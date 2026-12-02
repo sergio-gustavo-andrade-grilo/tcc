@@ -12,3 +12,24 @@ scrape_configs:
       insecure_skip_verify: true
     file_sd_configs:
       - files: ["/etc/prometheus/targets/usage-*.json"]
+  
+  - job_name: slurm-jobs
+    metrics_path: /metrics/jobs
+    scrape_interval: 15s
+    static_configs:
+      - targets: ["localhost:6817"]
+        labels: {cluster: hpc-1}
+
+  - job_name: slurm-nodes
+    metrics_path: /metrics/nodes
+    scrape_interval: 15s
+    static_configs:
+      - targets: ["localhost:6817"]
+        labels: {cluster: hpc-1}
+
+  - job_name: slurm-partitions
+    metrics_path: /metrics/partitions
+    scrape_interval: 15s
+    static_configs:
+      - targets: ["localhost:6817"]
+        labels: {cluster: hpc-1}

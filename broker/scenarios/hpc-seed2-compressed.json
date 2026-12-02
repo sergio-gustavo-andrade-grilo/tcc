@@ -1,0 +1,673 @@
+{
+  "params": {
+    "seed": 1,
+    "nodes": 1,
+    "duration_s": 1440.0,
+    "max_runtime_s": 1440,
+    "arar": 1.0,
+    "start_hour": 0.0
+  },
+  "summary": {
+    "jobs": 93,
+    "jobs_per_day": 93.0,
+    "serial_share": 0.269,
+    "median_nodes": 2,
+    "median_runtime_s": 121,
+    "median_runtime_over_estimate": 0.036,
+    "share_at_max_estimate": 0.226,
+    "offered_load": 1.05
+  },
+  "jobs": [
+    {
+      "id": "job-00000",
+      "submit_s": 0.7933333333333333,
+      "nodes": 1,
+      "runtime_s": 6,
+      "estimate_s": 600
+    },
+    {
+      "id": "job-00001",
+      "submit_s": 21.341666666666665,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 15
+    },
+    {
+      "id": "job-00002",
+      "submit_s": 25.711666666666666,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 15
+    },
+    {
+      "id": "job-00003",
+      "submit_s": 35.873333333333335,
+      "nodes": 1,
+      "runtime_s": 38,
+      "estimate_s": 960
+    },
+    {
+      "id": "job-00004",
+      "submit_s": 84.72333333333333,
+      "nodes": 1,
+      "runtime_s": 108,
+      "estimate_s": 1150
+    },
+    {
+      "id": "job-00005",
+      "submit_s": 89.04833333333333,
+      "nodes": 1,
+      "runtime_s": 6,
+      "estimate_s": 120
+    },
+    {
+      "id": "job-00006",
+      "submit_s": 90.77833333333334,
+      "nodes": 1,
+      "runtime_s": 2,
+      "estimate_s": 1150
+    },
+    {
+      "id": "job-00007",
+      "submit_s": 91.14666666666668,
+      "nodes": 1,
+      "runtime_s": 2,
+      "estimate_s": 60
+    },
+    {
+      "id": "job-00008",
+      "submit_s": 92.88000000000001,
+      "nodes": 1,
+      "runtime_s": 375,
+      "estimate_s": 1150
+    },
+    {
+      "id": "job-00009",
+      "submit_s": 97.555,
+      "nodes": 1,
+      "runtime_s": 228,
+      "estimate_s": 1440
+    },
+    {
+      "id": "job-00010",
+      "submit_s": 99.43666666666667,
+      "nodes": 1,
+      "runtime_s": 4,
+      "estimate_s": 15
+    },
+    {
+      "id": "job-00011",
+      "submit_s": 101.19,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 1080
+    },
+    {
+      "id": "job-00012",
+      "submit_s": 103.64,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 20
+    },
+    {
+      "id": "job-00013",
+      "submit_s": 169.8,
+      "nodes": 1,
+      "runtime_s": 6,
+      "estimate_s": 600
+    },
+    {
+      "id": "job-00014",
+      "submit_s": 186.27666666666667,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 120
+    },
+    {
+      "id": "job-00015",
+      "submit_s": 187.69500000000002,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 5
+    },
+    {
+      "id": "job-00016",
+      "submit_s": 217.73666666666668,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 10
+    },
+    {
+      "id": "job-00017",
+      "submit_s": 331.71666666666664,
+      "nodes": 1,
+      "runtime_s": 134,
+      "estimate_s": 600
+    },
+    {
+      "id": "job-00018",
+      "submit_s": 338.08,
+      "nodes": 1,
+      "runtime_s": 200,
+      "estimate_s": 1440
+    },
+    {
+      "id": "job-00019",
+      "submit_s": 471.01,
+      "nodes": 1,
+      "runtime_s": 5,
+      "estimate_s": 1150
+    },
+    {
+      "id": "job-00020",
+      "submit_s": 475.6066666666667,
+      "nodes": 1,
+      "runtime_s": 4,
+      "estimate_s": 240
+    },
+    {
+      "id": "job-00021",
+      "submit_s": 499.02000000000004,
+      "nodes": 1,
+      "runtime_s": 2,
+      "estimate_s": 10
+    },
+    {
+      "id": "job-00022",
+      "submit_s": 499.8333333333333,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 30
+    },
+    {
+      "id": "job-00023",
+      "submit_s": 510.4683333333333,
+      "nodes": 1,
+      "runtime_s": 149,
+      "estimate_s": 1440
+    },
+    {
+      "id": "job-00024",
+      "submit_s": 512.2183333333334,
+      "nodes": 1,
+      "runtime_s": 271,
+      "estimate_s": 300
+    },
+    {
+      "id": "job-00025",
+      "submit_s": 515.37,
+      "nodes": 1,
+      "runtime_s": 114,
+      "estimate_s": 120
+    },
+    {
+      "id": "job-00026",
+      "submit_s": 518.7083333333334,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 5
+    },
+    {
+      "id": "job-00027",
+      "submit_s": 521.6033333333334,
+      "nodes": 1,
+      "runtime_s": 114,
+      "estimate_s": 240
+    },
+    {
+      "id": "job-00028",
+      "submit_s": 521.8466666666667,
+      "nodes": 1,
+      "runtime_s": 197,
+      "estimate_s": 1440
+    },
+    {
+      "id": "job-00029",
+      "submit_s": 523.745,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 5
+    },
+    {
+      "id": "job-00030",
+      "submit_s": 526.81,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 1200
+    },
+    {
+      "id": "job-00031",
+      "submit_s": 541.3583333333333,
+      "nodes": 1,
+      "runtime_s": 6,
+      "estimate_s": 360
+    },
+    {
+      "id": "job-00032",
+      "submit_s": 544.1183333333333,
+      "nodes": 1,
+      "runtime_s": 4,
+      "estimate_s": 600
+    },
+    {
+      "id": "job-00033",
+      "submit_s": 547.8683333333333,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 1440
+    },
+    {
+      "id": "job-00034",
+      "submit_s": 548.8083333333333,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 5
+    },
+    {
+      "id": "job-00035",
+      "submit_s": 562.9699999999999,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 15
+    },
+    {
+      "id": "job-00036",
+      "submit_s": 607.105,
+      "nodes": 1,
+      "runtime_s": 724,
+      "estimate_s": 1440
+    },
+    {
+      "id": "job-00037",
+      "submit_s": 621.175,
+      "nodes": 1,
+      "runtime_s": 3,
+      "estimate_s": 30
+    },
+    {
+      "id": "job-00038",
+      "submit_s": 623.8683333333333,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 480
+    },
+    {
+      "id": "job-00039",
+      "submit_s": 624.0566666666667,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 15
+    },
+    {
+      "id": "job-00040",
+      "submit_s": 626.865,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 1150
+    },
+    {
+      "id": "job-00041",
+      "submit_s": 628.9283333333333,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 180
+    },
+    {
+      "id": "job-00042",
+      "submit_s": 630.005,
+      "nodes": 1,
+      "runtime_s": 328,
+      "estimate_s": 1150
+    },
+    {
+      "id": "job-00043",
+      "submit_s": 632.1933333333333,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 15
+    },
+    {
+      "id": "job-00044",
+      "submit_s": 635.3616666666666,
+      "nodes": 1,
+      "runtime_s": 166,
+      "estimate_s": 1150
+    },
+    {
+      "id": "job-00045",
+      "submit_s": 635.7816666666666,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 1320
+    },
+    {
+      "id": "job-00046",
+      "submit_s": 659.6183333333333,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 10
+    },
+    {
+      "id": "job-00047",
+      "submit_s": 670.1,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 20
+    },
+    {
+      "id": "job-00048",
+      "submit_s": 670.6733333333334,
+      "nodes": 1,
+      "runtime_s": 24,
+      "estimate_s": 720
+    },
+    {
+      "id": "job-00049",
+      "submit_s": 674.7933333333333,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 20
+    },
+    {
+      "id": "job-00050",
+      "submit_s": 682.075,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 15
+    },
+    {
+      "id": "job-00051",
+      "submit_s": 682.33,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 180
+    },
+    {
+      "id": "job-00052",
+      "submit_s": 683.185,
+      "nodes": 1,
+      "runtime_s": 3,
+      "estimate_s": 10
+    },
+    {
+      "id": "job-00053",
+      "submit_s": 683.535,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 30
+    },
+    {
+      "id": "job-00054",
+      "submit_s": 683.9033333333333,
+      "nodes": 1,
+      "runtime_s": 241,
+      "estimate_s": 1440
+    },
+    {
+      "id": "job-00055",
+      "submit_s": 689.1766666666666,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 20
+    },
+    {
+      "id": "job-00056",
+      "submit_s": 689.9516666666666,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 1440
+    },
+    {
+      "id": "job-00057",
+      "submit_s": 690.0466666666667,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 1440
+    },
+    {
+      "id": "job-00058",
+      "submit_s": 691.16,
+      "nodes": 1,
+      "runtime_s": 173,
+      "estimate_s": 180
+    },
+    {
+      "id": "job-00059",
+      "submit_s": 691.3966666666668,
+      "nodes": 1,
+      "runtime_s": 6,
+      "estimate_s": 180
+    },
+    {
+      "id": "job-00060",
+      "submit_s": 693.0516666666666,
+      "nodes": 1,
+      "runtime_s": 130,
+      "estimate_s": 1150
+    },
+    {
+      "id": "job-00061",
+      "submit_s": 695.6883333333334,
+      "nodes": 1,
+      "runtime_s": 252,
+      "estimate_s": 1440
+    },
+    {
+      "id": "job-00062",
+      "submit_s": 695.9916666666667,
+      "nodes": 1,
+      "runtime_s": 342,
+      "estimate_s": 1440
+    },
+    {
+      "id": "job-00063",
+      "submit_s": 696.3216666666667,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 5
+    },
+    {
+      "id": "job-00064",
+      "submit_s": 700.2983333333334,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 15
+    },
+    {
+      "id": "job-00065",
+      "submit_s": 700.7533333333333,
+      "nodes": 1,
+      "runtime_s": 85,
+      "estimate_s": 1440
+    },
+    {
+      "id": "job-00066",
+      "submit_s": 710.6033333333332,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 5
+    },
+    {
+      "id": "job-00067",
+      "submit_s": 711.0633333333334,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 1440
+    },
+    {
+      "id": "job-00068",
+      "submit_s": 712.0583333333333,
+      "nodes": 1,
+      "runtime_s": 336,
+      "estimate_s": 600
+    },
+    {
+      "id": "job-00069",
+      "submit_s": 712.7816666666666,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 10
+    },
+    {
+      "id": "job-00070",
+      "submit_s": 712.9333333333333,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 1150
+    },
+    {
+      "id": "job-00071",
+      "submit_s": 1252.0083333333334,
+      "nodes": 1,
+      "runtime_s": 663,
+      "estimate_s": 1440
+    },
+    {
+      "id": "job-00072",
+      "submit_s": 1253.0183333333334,
+      "nodes": 1,
+      "runtime_s": 2,
+      "estimate_s": 240
+    },
+    {
+      "id": "job-00073",
+      "submit_s": 1254.0466666666666,
+      "nodes": 1,
+      "runtime_s": 277,
+      "estimate_s": 960
+    },
+    {
+      "id": "job-00074",
+      "submit_s": 1263.6066666666666,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 1440
+    },
+    {
+      "id": "job-00075",
+      "submit_s": 1264.4616666666666,
+      "nodes": 1,
+      "runtime_s": 140,
+      "estimate_s": 180
+    },
+    {
+      "id": "job-00076",
+      "submit_s": 1284.3,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 5
+    },
+    {
+      "id": "job-00077",
+      "submit_s": 1287.8600000000001,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 10
+    },
+    {
+      "id": "job-00078",
+      "submit_s": 1328.3233333333333,
+      "nodes": 1,
+      "runtime_s": 245,
+      "estimate_s": 1440
+    },
+    {
+      "id": "job-00079",
+      "submit_s": 1337.3216666666667,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 900
+    },
+    {
+      "id": "job-00080",
+      "submit_s": 1339.0966666666668,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 600
+    },
+    {
+      "id": "job-00081",
+      "submit_s": 1339.905,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 10
+    },
+    {
+      "id": "job-00082",
+      "submit_s": 1342.1566666666665,
+      "nodes": 1,
+      "runtime_s": 188,
+      "estimate_s": 1440
+    },
+    {
+      "id": "job-00083",
+      "submit_s": 1342.595,
+      "nodes": 1,
+      "runtime_s": 781,
+      "estimate_s": 1440
+    },
+    {
+      "id": "job-00084",
+      "submit_s": 1343.835,
+      "nodes": 1,
+      "runtime_s": 513,
+      "estimate_s": 1440
+    },
+    {
+      "id": "job-00085",
+      "submit_s": 1345.2483333333332,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 300
+    },
+    {
+      "id": "job-00086",
+      "submit_s": 1346.0366666666666,
+      "nodes": 1,
+      "runtime_s": 318,
+      "estimate_s": 1440
+    },
+    {
+      "id": "job-00087",
+      "submit_s": 1347.535,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 1440
+    },
+    {
+      "id": "job-00088",
+      "submit_s": 1355.47,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 5
+    },
+    {
+      "id": "job-00089",
+      "submit_s": 1420.5766666666668,
+      "nodes": 1,
+      "runtime_s": 203,
+      "estimate_s": 360
+    },
+    {
+      "id": "job-00090",
+      "submit_s": 1424.3333333333333,
+      "nodes": 1,
+      "runtime_s": 3,
+      "estimate_s": 15
+    },
+    {
+      "id": "job-00091",
+      "submit_s": 1425.5733333333333,
+      "nodes": 1,
+      "runtime_s": 113,
+      "estimate_s": 1150
+    },
+    {
+      "id": "job-00092",
+      "submit_s": 1426.0716666666667,
+      "nodes": 1,
+      "runtime_s": 1,
+      "estimate_s": 15
+    }
+  ]
+}

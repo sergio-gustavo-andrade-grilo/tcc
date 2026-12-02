@@ -1,0 +1,47 @@
+name: slurm
+
+services:
+  controller:
+    build: ./images/controller
+    hostname: controller
+    ports:
+      - "6817:6817"
+    volumes:
+      - ./credentials/munge/munge.key:/tmp/munge.key:ro
+      - ./credentials/slurm/slurm.conf:/etc/slurm/slurm.conf:ro
+      - ./credentials/slurm/cgroup.conf:/etc/slurm/cgroup.conf:ro
+      - slurm_shared:/app
+      - slurm_state:/var/spool/slurmctld
+
+  compute-1:
+    build: ./images/compute
+    hostname: compute-1
+    volumes:
+      - ./credentials/munge/munge.key:/tmp/munge.key:ro
+      - ./credentials/slurm/slurm.conf:/etc/slurm/slurm.conf:ro
+      - ./credentials/slurm/cgroup.conf:/etc/slurm/cgroup.conf:ro
+      - slurm_shared:/app
+
+  compute-2:
+    build: ./images/compute
+    hostname: compute-2
+    volumes:
+      - ./credentials/munge/munge.key:/tmp/munge.key:ro
+      - ./credentials/slurm/slurm.conf:/etc/slurm/slurm.conf:ro
+      - ./credentials/slurm/cgroup.conf:/etc/slurm/cgroup.conf:ro
+      - slurm_shared:/app
+
+  login:
+    build: ./images/login
+    hostname: login
+    depends_on:
+      - controller
+    volumes:
+      - ./credentials/munge/munge.key:/tmp/munge.key:ro
+      - ./credentials/slurm/slurm.conf:/etc/slurm/slurm.conf:ro
+      - ./credentials/slurm/cgroup.conf:/etc/slurm/cgroup.conf:ro
+      - slurm_shared:/app
+
+volumes:
+  slurm_shared:
+  slurm_state:

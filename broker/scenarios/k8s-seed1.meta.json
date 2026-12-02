@@ -1,0 +1,34 @@
+{
+ "params": {
+  "seed": 1,
+  "clusters": [
+   "tcc-a",
+   "tcc-b"
+  ],
+  "pods": 20,
+  "mix": {
+   "over": 0.3,
+   "well": 0.5,
+   "under": 0.2
+  },
+  "arrival_window_s": 120.0,
+  "lifetime_s": [
+   600.0,
+   900.0
+  ],
+  "unschedulable": 0,
+  "over_below": 0.3,
+  "under_above": 1.0,
+  "node_cpu_m": 32000,
+  "node_memory_mi": 262144,
+  "max_fill": 0.8
+ },
+ "counts": {
+  "expected_cpu:under_provisioned": 5,
+  "expected_memory:under_provisioned": 3,
+  "expected_cpu:over_provisioned": 8,
+  "expected_memory:over_provisioned": 4,
+  "expected_cpu:well_sized": 7,
+  "expected_memory:well_sized": 13
+ }
+}
