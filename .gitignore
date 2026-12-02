@@ -1,6 +1,10 @@
 data/raw/
 data/processed/
 infra/kwok/.generated/
+infra/slurm/.generated/
+infra/slurm/credentials/munge/munge.key
+slurm-*.out
+*.lock
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

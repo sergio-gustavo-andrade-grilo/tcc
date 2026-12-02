@@ -1,0 +1,362 @@
+[
+ {
+  "at": 4,
+  "cluster": "tcc-b",
+  "action": "create",
+  "pod": "under-under-019",
+  "cpu_request_m": 1000,
+  "memory_request_mi": 128,
+  "cpu_usage_m": 1683,
+  "memory_usage_mi": 253,
+  "expected_cpu": "under_provisioned",
+  "expected_memory": "under_provisioned"
+ },
+ {
+  "at": 8,
+  "cluster": "tcc-b",
+  "action": "create",
+  "pod": "over-over-015",
+  "cpu_request_m": 2000,
+  "memory_request_mi": 512,
+  "cpu_usage_m": 71,
+  "memory_usage_mi": 97,
+  "expected_cpu": "over_provisioned",
+  "expected_memory": "over_provisioned"
+ },
+ {
+  "at": 22,
+  "cluster": "tcc-a",
+  "action": "create",
+  "pod": "well-well-016",
+  "cpu_request_m": 500,
+  "memory_request_mi": 256,
+  "cpu_usage_m": 329,
+  "memory_usage_mi": 222,
+  "expected_cpu": "well_sized",
+  "expected_memory": "well_sized"
+ },
+ {
+  "at": 30,
+  "cluster": "tcc-a",
+  "action": "create",
+  "pod": "over-well-018",
+  "cpu_request_m": 500,
+  "memory_request_mi": 1024,
+  "cpu_usage_m": 83,
+  "memory_usage_mi": 669,
+  "expected_cpu": "over_provisioned",
+  "expected_memory": "well_sized"
+ },
+ {
+  "at": 50,
+  "cluster": "tcc-b",
+  "action": "create",
+  "pod": "under-well-013",
+  "cpu_request_m": 250,
+  "memory_request_mi": 2048,
+  "cpu_usage_m": 501,
+  "memory_usage_mi": 1793,
+  "expected_cpu": "under_provisioned",
+  "expected_memory": "well_sized"
+ },
+ {
+  "at": 51,
+  "cluster": "tcc-a",
+  "action": "create",
+  "pod": "over-well-012",
+  "cpu_request_m": 2000,
+  "memory_request_mi": 256,
+  "cpu_usage_m": 236,
+  "memory_usage_mi": 198,
+  "expected_cpu": "over_provisioned",
+  "expected_memory": "well_sized"
+ },
+ {
+  "at": 57,
+  "cluster": "tcc-a",
+  "action": "create",
+  "pod": "over-under-000",
+  "cpu_request_m": 100,
+  "memory_request_mi": 512,
+  "cpu_usage_m": 5,
+  "memory_usage_mi": 1328,
+  "expected_cpu": "over_provisioned",
+  "expected_memory": "under_provisioned"
+ },
+ {
+  "at": 60,
+  "cluster": "tcc-a",
+  "action": "create",
+  "pod": "under-well-006",
+  "cpu_request_m": 250,
+  "memory_request_mi": 512,
+  "cpu_usage_m": 446,
+  "memory_usage_mi": 481,
+  "expected_cpu": "under_provisioned",
+  "expected_memory": "well_sized"
+ },
+ {
+  "at": 65,
+  "cluster": "tcc-a",
+  "action": "create",
+  "pod": "under-well-002",
+  "cpu_request_m": 100,
+  "memory_request_mi": 512,
+  "cpu_usage_m": 135,
+  "memory_usage_mi": 287,
+  "expected_cpu": "under_provisioned",
+  "expected_memory": "well_sized"
+ },
+ {
+  "at": 65,
+  "cluster": "tcc-a",
+  "action": "create",
+  "pod": "well-over-010",
+  "cpu_request_m": 2000,
+  "memory_request_mi": 256,
+  "cpu_usage_m": 1886,
+  "memory_usage_mi": 41,
+  "expected_cpu": "well_sized",
+  "expected_memory": "over_provisioned"
+ },
+ {
+  "at": 66,
+  "cluster": "tcc-b",
+  "action": "create",
+  "pod": "over-well-011",
+  "cpu_request_m": 2000,
+  "memory_request_mi": 512,
+  "cpu_usage_m": 216,
+  "memory_usage_mi": 337,
+  "expected_cpu": "over_provisioned",
+  "expected_memory": "well_sized"
+ },
+ {
+  "at": 76,
+  "cluster": "tcc-a",
+  "action": "create",
+  "pod": "well-well-014",
+  "cpu_request_m": 500,
+  "memory_request_mi": 1024,
+  "cpu_usage_m": 395,
+  "memory_usage_mi": 893,
+  "expected_cpu": "well_sized",
+  "expected_memory": "well_sized"
+ },
+ {
+  "at": 80,
+  "cluster": "tcc-b",
+  "action": "create",
+  "pod": "well-under-007",
+  "cpu_request_m": 1000,
+  "memory_request_mi": 256,
+  "cpu_usage_m": 847,
+  "memory_usage_mi": 509,
+  "expected_cpu": "well_sized",
+  "expected_memory": "under_provisioned"
+ },
+ {
+  "at": 83,
+  "cluster": "tcc-b",
+  "action": "create",
+  "pod": "over-well-001",
+  "cpu_request_m": 1000,
+  "memory_request_mi": 1024,
+  "cpu_usage_m": 133,
+  "memory_usage_mi": 877,
+  "expected_cpu": "over_provisioned",
+  "expected_memory": "well_sized"
+ },
+ {
+  "at": 84,
+  "cluster": "tcc-b",
+  "action": "create",
+  "pod": "over-over-017",
+  "cpu_request_m": 250,
+  "memory_request_mi": 512,
+  "cpu_usage_m": 35,
+  "memory_usage_mi": 41,
+  "expected_cpu": "over_provisioned",
+  "expected_memory": "over_provisioned"
+ },
+ {
+  "at": 93,
+  "cluster": "tcc-a",
+  "action": "create",
+  "pod": "under-well-008",
+  "cpu_request_m": 500,
+  "memory_request_mi": 128,
+  "cpu_usage_m": 1023,
+  "memory_usage_mi": 96,
+  "expected_cpu": "under_provisioned",
+  "expected_memory": "well_sized"
+ },
+ {
+  "at": 110,
+  "cluster": "tcc-a",
+  "action": "create",
+  "pod": "well-well-004",
+  "cpu_request_m": 1000,
+  "memory_request_mi": 512,
+  "cpu_usage_m": 921,
+  "memory_usage_mi": 367,
+  "expected_cpu": "well_sized",
+  "expected_memory": "well_sized"
+ },
+ {
+  "at": 113,
+  "cluster": "tcc-b",
+  "action": "create",
+  "pod": "well-over-003",
+  "cpu_request_m": 1000,
+  "memory_request_mi": 128,
+  "cpu_usage_m": 761,
+  "memory_usage_mi": 20,
+  "expected_cpu": "well_sized",
+  "expected_memory": "over_provisioned"
+ },
+ {
+  "at": 117,
+  "cluster": "tcc-b",
+  "action": "create",
+  "pod": "over-well-005",
+  "cpu_request_m": 500,
+  "memory_request_mi": 128,
+  "cpu_usage_m": 78,
+  "memory_usage_mi": 116,
+  "expected_cpu": "over_provisioned",
+  "expected_memory": "well_sized"
+ },
+ {
+  "at": 118,
+  "cluster": "tcc-b",
+  "action": "create",
+  "pod": "well-well-009",
+  "cpu_request_m": 100,
+  "memory_request_mi": 1024,
+  "cpu_usage_m": 57,
+  "memory_usage_mi": 851,
+  "expected_cpu": "well_sized",
+  "expected_memory": "well_sized"
+ },
+ {
+  "at": 650,
+  "cluster": "tcc-b",
+  "action": "delete",
+  "pod": "under-well-013"
+ },
+ {
+  "at": 668,
+  "cluster": "tcc-a",
+  "action": "delete",
+  "pod": "over-well-012"
+ },
+ {
+  "at": 709,
+  "cluster": "tcc-a",
+  "action": "delete",
+  "pod": "well-well-016"
+ },
+ {
+  "at": 763,
+  "cluster": "tcc-b",
+  "action": "delete",
+  "pod": "over-well-001"
+ },
+ {
+  "at": 771,
+  "cluster": "tcc-a",
+  "action": "delete",
+  "pod": "over-under-000"
+ },
+ {
+  "at": 790,
+  "cluster": "tcc-b",
+  "action": "delete",
+  "pod": "well-under-007"
+ },
+ {
+  "at": 833,
+  "cluster": "tcc-b",
+  "action": "delete",
+  "pod": "over-over-017"
+ },
+ {
+  "at": 841,
+  "cluster": "tcc-a",
+  "action": "delete",
+  "pod": "well-well-014"
+ },
+ {
+  "at": 849,
+  "cluster": "tcc-a",
+  "action": "delete",
+  "pod": "under-well-008"
+ },
+ {
+  "at": 849,
+  "cluster": "tcc-a",
+  "action": "delete",
+  "pod": "over-well-018"
+ },
+ {
+  "at": 867,
+  "cluster": "tcc-b",
+  "action": "delete",
+  "pod": "over-well-005"
+ },
+ {
+  "at": 868,
+  "cluster": "tcc-b",
+  "action": "delete",
+  "pod": "over-over-015"
+ },
+ {
+  "at": 879,
+  "cluster": "tcc-b",
+  "action": "delete",
+  "pod": "well-over-003"
+ },
+ {
+  "at": 892,
+  "cluster": "tcc-b",
+  "action": "delete",
+  "pod": "under-under-019"
+ },
+ {
+  "at": 896,
+  "cluster": "tcc-b",
+  "action": "delete",
+  "pod": "well-well-009"
+ },
+ {
+  "at": 923,
+  "cluster": "tcc-a",
+  "action": "delete",
+  "pod": "well-over-010"
+ },
+ {
+  "at": 942,
+  "cluster": "tcc-a",
+  "action": "delete",
+  "pod": "under-well-006"
+ },
+ {
+  "at": 947,
+  "cluster": "tcc-a",
+  "action": "delete",
+  "pod": "under-well-002"
+ },
+ {
+  "at": 953,
+  "cluster": "tcc-b",
+  "action": "delete",
+  "pod": "over-well-011"
+ },
+ {
+  "at": 987,
+  "cluster": "tcc-a",
+  "action": "delete",
+  "pod": "well-well-004"
+ }
+]

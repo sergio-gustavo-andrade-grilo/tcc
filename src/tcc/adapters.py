@@ -1,0 +1,350 @@
+"""Translates native Prometheus metrics into the common schema.
+
+The LLM never sees PromQL or native metric names, only what comes out of here.
+"""
+from abc import ABC, abstractmethod
+
+from tcc import prometheus
+from tcc.schema import ORCHESTRATOR_DIAGNOSES, NodeState, WorkloadState, envelope
+
+SORT_KEYS = ("cpu_utilization", "mem_utilization", "cpu_allocated_ratio", "mem_allocated_ratio")
+_MB_TO_BYTES = 1024 * 1024
+
+
+def _selector(cluster: str) -> str:
+    escaped = cluster.replace("\\", "\\\\").replace('"', '\\"')
+    return f'cluster="{escaped}"'
+
+
+def _ratio(part: float | None, whole: float | None) -> float | None:
+    if part is None or not whole:
+        return None
+    return round(part / whole, 4)
+
+
+def _scalar(promql: str) -> float | None:
+    res = prometheus.query(promql)
+    return res[0]["value"] if res else None
+
+
+def discover_clusters() -> list[dict]:
+    """Clusters come from Prometheus itself (label 'cluster'), not from a config file."""
+    clusters: list[dict] = []
+    seen: set[str] = set()
+
+    for s in prometheus.query("count by (cluster) (kube_node_info)"):
+        cid = s["labels"].get("cluster")
+        if cid and cid not in seen:
+            seen.add(cid)
+            clusters.append({
+                "id": cid,
+                "orchestrator": "kubernetes",
+                "node_count": int(s["value"]),
+                "supported_diagnoses": ORCHESTRATOR_DIAGNOSES["kubernetes"],
+            })
+
+    for s in prometheus.query("count by (cluster) (slurm_node_cpus)"):
+        cid = s["labels"].get("cluster")
+        if cid and cid not in seen:
+            seen.add(cid)
+            clusters.append({
+                "id": cid,
+                "orchestrator": "slurm",
+                "node_count": int(s["value"]),
+                "supported_diagnoses": ORCHESTRATOR_DIAGNOSES["slurm"],
+            })
+
+    return clusters
+
+
+class ClusterAdapter(ABC):
+    orchestrator: str
+
+    def __init__(self, cluster: str) -> None:
+        self.cluster = cluster
+
+    @abstractmethod
+    def overview(self, window_s: int = 300) -> dict: ...
+
+    @abstractmethod
+    def list_nodes(self, state: str | None = None, sort_by: str = "cpu_utilization",
+                   limit: int = 20, window_s: int = 300) -> dict: ...
+
+
+class KubernetesAdapter(ClusterAdapter):
+    orchestrator = "kubernetes"
+
+    def _by_node(self, promql: str) -> dict[str, float]:
+        return {s["labels"]["node"]: s["value"]
+                for s in prometheus.query(promql) if "node" in s["labels"]}
+
+    def _nodes(self, window_s: int) -> tuple[list[dict], list[str]]:
+        c, w = _selector(self.cluster), f"{window_s}s"
+        names = sorted(s["labels"]["node"] for s in prometheus.query(f"kube_node_info{{{c}}}")
+                       if "node" in s["labels"])
+        ready = self._by_node(f'kube_node_status_condition{{{c},condition="Ready",status="true"}}')
+        unsched = self._by_node(f"kube_node_spec_unschedulable{{{c}}}")
+        cpu_cap = self._by_node(f'kube_node_status_capacity{{{c},resource="cpu"}}')
+        mem_cap = self._by_node(f'kube_node_status_capacity{{{c},resource="memory"}}')
+        cpu_req = self._by_node(f'sum by (node) (kube_pod_container_resource_requests{{{c},resource="cpu"}})')
+        mem_req = self._by_node(f'sum by (node) (kube_pod_container_resource_requests{{{c},resource="memory"}})')
+        cpu_use = self._by_node(f"sum by (node) (rate(container_cpu_usage_seconds_total{{{c}}}[{w}]))")
+        mem_use = self._by_node(f"sum by (node) (container_memory_working_set_bytes{{{c}}})")
+
+        # Window-sustained minimum pending pods (avoids transient scheduling bursts)
+        pending_min = _scalar(f'min_over_time(sum(kube_pod_status_phase{{{c},phase="Pending"}})[{w}:15s])')
+
+        missing = []
+        if names and not cpu_cap:
+            missing.append("node_capacity")
+        if cpu_req and not cpu_use:
+            missing.append("usage")
+
+        nodes = []
+        for n in names:
+            r = ready.get(n)
+            if r is None:
+                state = NodeState.UNKNOWN
+            elif r < 1:
+                state = NodeState.UNAVAILABLE
+            elif unsched.get(n, 0) >= 1:
+                state = NodeState.DRAINING
+            else:
+                state = NodeState.READY
+            nodes.append({
+                "id": n,
+                "state": state.value,
+                "cpu_capacity": cpu_cap.get(n),
+                "cpu_used": round(cpu_use.get(n, 0.0), 4),
+                "cpu_utilization": _ratio(cpu_use.get(n, 0.0), cpu_cap.get(n)),
+                "cpu_allocated_ratio": _ratio(cpu_req.get(n, 0.0), cpu_cap.get(n)),
+                "mem_capacity": mem_cap.get(n),
+                "mem_used": mem_use.get(n, 0.0),
+                "mem_utilization": _ratio(mem_use.get(n, 0.0), mem_cap.get(n)),
+                "mem_allocated_ratio": _ratio(mem_req.get(n, 0.0), mem_cap.get(n)),
+            })
+        return nodes, missing, int(pending_min or 0)
+
+    def overview(self, window_s: int = 300) -> dict:
+        nodes, missing, pending_sustained = self._nodes(window_s)
+        by_state = {s.value: 0 for s in NodeState}
+        for n in nodes:
+            by_state[n["state"]] += 1
+
+        def total(key: str) -> float | None:
+            values = [n[key] for n in nodes if n[key] is not None]
+            return sum(values) if values else None
+
+        cpu_cap, mem_cap = total("cpu_capacity"), total("mem_capacity")
+        cpu_use, mem_use = total("cpu_used"), total("mem_used")
+        cpu_req = sum((n["cpu_allocated_ratio"] or 0) * (n["cpu_capacity"] or 0) for n in nodes)
+        mem_req = sum((n["mem_allocated_ratio"] or 0) * (n["mem_capacity"] or 0) for n in nodes)
+
+        phases = {s.value: 0 for s in WorkloadState}
+        for s in prometheus.query(f"sum by (phase) (kube_pod_status_phase{{{_selector(self.cluster)}}})"):
+            phase = s["labels"].get("phase", "").lower()
+            if phase in phases:
+                phases[phase] = int(s["value"])
+
+        data = {
+            "orchestrator": self.orchestrator,
+            "supported_diagnoses": ORCHESTRATOR_DIAGNOSES[self.orchestrator],
+            "nodes_by_state": by_state,
+            "cpu": {
+                "capacity": cpu_cap,
+                "used": cpu_use,
+                "utilization": _ratio(cpu_use, cpu_cap),
+                "allocated_ratio": _ratio(cpu_req, cpu_cap),
+                "max_node_free": max(
+                    ((n["cpu_capacity"] or 0) * (1 - (n["cpu_allocated_ratio"] or 0))
+                     for n in nodes if n["state"] == NodeState.READY.value),
+                    default=0.0,
+                ),
+            },
+            "memory": {
+                "capacity": mem_cap,
+                "used": mem_use,
+                "utilization": _ratio(mem_use, mem_cap),
+                "allocated_ratio": _ratio(mem_req, mem_cap),
+            },
+            "workloads_by_state": phases,
+            "window_sustained": {
+                "pending_min": pending_sustained,
+            },
+        }
+        return envelope(self.cluster, window_s, data, missing)
+
+    def list_nodes(self, state: str | None = None, sort_by: str = "cpu_utilization",
+                   limit: int = 20, window_s: int = 300) -> dict:
+        if sort_by not in SORT_KEYS:
+            raise ValueError(f"sort_by must be one of {SORT_KEYS}")
+        nodes, missing, _ = self._nodes(window_s)
+        if state:
+            nodes = [n for n in nodes if n["state"] == state]
+        nodes.sort(key=lambda n: n[sort_by] if n[sort_by] is not None else -1, reverse=True)
+        return envelope(self.cluster, window_s, {"nodes": nodes[:limit], "total": len(nodes)}, missing)
+
+
+class SlurmAdapter(ClusterAdapter):
+    orchestrator = "slurm"
+
+    def _by_node(self, promql: str) -> dict[str, float]:
+        return {s["labels"]["node"]: s["value"]
+                for s in prometheus.query(promql) if "node" in s["labels"]}
+
+    def _nodes(self, window_s: int) -> tuple[list[dict], list[str]]:
+        c, w = _selector(self.cluster), f"{window_s}s"
+        cpu_cap = self._by_node(f"slurm_node_cpus{{{c}}}")
+        cpu_eff = self._by_node(f"slurm_node_cpus_effective{{{c}}}")
+        cpu_alloc = self._by_node(f"slurm_node_cpus_alloc{{{c}}}")
+        cpu_idle = self._by_node(f"slurm_node_cpus_idle{{{c}}}")
+        mem_cap_mb = self._by_node(f"slurm_node_memory_bytes{{{c}}}")
+        mem_alloc_mb = self._by_node(f"slurm_node_memory_alloc_bytes{{{c}}}")
+
+        # Sustained window indicators per node
+        eff_max = self._by_node(f"max_over_time(slurm_node_cpus_effective{{{c}}}[{w}:15s])")
+        alloc_min = self._by_node(f"min_over_time(slurm_node_cpus_alloc{{{c}}}[{w}:15s])")
+
+        # Slurm native OpenMetrics exposes allocation/utilization but not per-job RSS usage
+        missing = ["usage"]
+        if not cpu_cap:
+            missing.append("node_capacity")
+
+        nodes = []
+        for n in sorted(cpu_cap.keys()):
+            cap = cpu_cap.get(n)
+            eff = cpu_eff.get(n, cap)
+            alloc = cpu_alloc.get(n, 0.0)
+            idle = cpu_idle.get(n, 0.0)
+            m_cap = (mem_cap_mb[n] * _MB_TO_BYTES) if n in mem_cap_mb else None
+            m_alloc = (mem_alloc_mb.get(n, 0.0) * _MB_TO_BYTES) if m_cap is not None else None
+
+            # In Slurm OpenMetrics, drained/down nodes drop effective CPUs to 0 while configured CPUs > 0
+            if cap and (eff is not None and eff == 0):
+                state = NodeState.UNAVAILABLE
+            else:
+                state = NodeState.READY
+
+            nodes.append({
+                "id": n,
+                "state": state.value,
+                "cpu_capacity": cap,
+                "cpu_effective": eff,
+                "cpu_allocated": alloc,
+                "cpu_idle": idle,
+                "cpu_used": None,
+                "cpu_utilization": None,
+                "cpu_allocated_ratio": _ratio(alloc, cap),
+                "cpu_allocated_ratio_window_min": _ratio(alloc_min.get(n, alloc), cap),
+                "sustained_unavailable": bool(cap and eff_max.get(n, eff) == 0),
+                "mem_capacity": m_cap,
+                "mem_used": None,
+                "mem_utilization": None,
+                "mem_allocated_ratio": _ratio(m_alloc, m_cap),
+            })
+        return nodes, missing
+
+    def overview(self, window_s: int = 300) -> dict:
+        c, w = _selector(self.cluster), f"{window_s}s"
+        nodes, missing = self._nodes(window_s)
+
+        n_total = int(_scalar(f"slurm_nodes{{{c}}}") or len(nodes))
+        n_down = int(_scalar(f"slurm_nodes_down{{{c}}}") or 0)
+        n_drain = int(_scalar(f"slurm_nodes_drain{{{c}}}") or 0)
+        n_drained = int(_scalar(f"slurm_nodes_drained{{{c}}}") or 0)
+        n_draining = int(_scalar(f"slurm_nodes_draining{{{c}}}") or 0)
+
+        unavailable_now = n_down + n_drained
+        draining_now = n_draining if n_draining > 0 else max(0, n_drain - n_drained)
+        ready_now = max(0, n_total - unavailable_now - draining_now)
+
+        by_state = {
+            NodeState.READY.value: ready_now,
+            NodeState.UNAVAILABLE.value: unavailable_now,
+            NodeState.DRAINING.value: draining_now,
+            NodeState.UNKNOWN.value: 0,
+        }
+
+        cpu_cap = sum(n["cpu_capacity"] for n in nodes if n["cpu_capacity"] is not None) or None
+        cpu_alloc = sum(n["cpu_allocated"] for n in nodes)
+        cpu_idle = sum(n["cpu_idle"] for n in nodes if n["state"] == NodeState.READY.value)
+        mem_cap = sum(n["mem_capacity"] for n in nodes if n["mem_capacity"] is not None) or None
+        mem_alloc = sum(
+            (n["mem_allocated_ratio"] or 0.0) * (n["mem_capacity"] or 0.0) for n in nodes
+        )
+
+        # Jobs metrics (cluster-wide)
+        jobs_running = int(_scalar(f"slurm_jobs_running{{{c}}}") or 0)
+        jobs_pending = int(_scalar(f"slurm_jobs_pending{{{c}}}") or 0)
+        jobs_hold = int(_scalar(f"slurm_jobs_hold{{{c}}}") or 0)
+        jobs_failed = int(_scalar(f"slurm_jobs_failed{{{c}}}") or 0)
+        jobs_completed = int(_scalar(f"slurm_jobs_completed{{{c}}}") or 0)
+        # Non-held pending jobs indicate genuine resource/priority wait
+        effective_pending = max(0, jobs_pending - jobs_hold)
+
+        # Window-sustained aggregates (minimum over window_s)
+        pending_min = _scalar(
+            f"min_over_time((slurm_jobs_pending{{{c}}} - slurm_jobs_hold{{{c}}})[{w}:15s])"
+        )
+        unavail_min = _scalar(
+            f"min_over_time((slurm_nodes_down{{{c}}} + slurm_nodes_drain{{{c}}})[{w}:15s])"
+        )
+        alloc_ratio_min = _scalar(
+            f"min_over_time((sum(slurm_node_cpus_alloc{{{c}}}) / sum(slurm_node_cpus{{{c}}}))[{w}:15s])"
+        )
+
+        data = {
+            "orchestrator": self.orchestrator,
+            "supported_diagnoses": ORCHESTRATOR_DIAGNOSES[self.orchestrator],
+            "nodes_by_state": by_state,
+            "cpu": {
+                "capacity": cpu_cap,
+                "allocated": cpu_alloc,
+                "idle": cpu_idle,
+                "used": None,
+                "utilization": None,
+                "allocated_ratio": _ratio(cpu_alloc, cpu_cap),
+                "max_node_idle": max(
+                    (n["cpu_idle"] for n in nodes if n["state"] == NodeState.READY.value),
+                    default=0.0,
+                ),
+            },
+            "memory": {
+                "capacity": mem_cap,
+                "used": None,
+                "utilization": None,
+                "allocated_ratio": _ratio(mem_alloc, mem_cap),
+            },
+            "workloads_by_state": {
+                WorkloadState.PENDING.value: effective_pending,
+                WorkloadState.RUNNING.value: jobs_running,
+                WorkloadState.SUCCEEDED.value: jobs_completed,
+                WorkloadState.FAILED.value: jobs_failed,
+                WorkloadState.UNKNOWN.value: jobs_hold,
+            },
+            "window_sustained": {
+                "pending_min": int(pending_min) if pending_min is not None else effective_pending,
+                "unavailable_or_draining_nodes_min": int(unavail_min) if unavail_min is not None else (n_down + n_drain),
+                "cpu_allocated_ratio_min": round(alloc_ratio_min, 4) if alloc_ratio_min is not None else _ratio(cpu_alloc, cpu_cap),
+            },
+        }
+        return envelope(self.cluster, window_s, data, missing)
+
+    def list_nodes(self, state: str | None = None, sort_by: str = "cpu_allocated_ratio",
+                   limit: int = 20, window_s: int = 300) -> dict:
+        if sort_by not in SORT_KEYS:
+            raise ValueError(f"sort_by must be one of {SORT_KEYS}")
+        nodes, missing = self._nodes(window_s)
+        if state:
+            nodes = [n for n in nodes if n["state"] == state]
+        nodes.sort(key=lambda n: n[sort_by] if n[sort_by] is not None else -1, reverse=True)
+        return envelope(self.cluster, window_s, {"nodes": nodes[:limit], "total": len(nodes)}, missing)
+
+
+def get_adapter(cluster: str) -> ClusterAdapter:
+    for c in discover_clusters():
+        if c["id"] == cluster:
+            if c["orchestrator"] == "slurm":
+                return SlurmAdapter(cluster)
+            return KubernetesAdapter(cluster)
+    raise ValueError(f"unknown cluster: {cluster}")
