@@ -1,9 +1,25 @@
 """Common vocabulary and structured diagnosis schema shared by adapters, tools and agent."""
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Literal
 
 from pydantic import BaseModel, Field
+
+
+@dataclass(frozen=True)
+class Thresholds:
+    """Single source of truth for anomaly thresholds shared by baseline and prompt."""
+
+    over_provisioned_alloc_min: float = 0.70
+    over_provisioned_util_max: float = 0.25
+    under_provisioned_util_min: float = 0.85
+    capacity_pressure_alloc_min: float = 0.85
+    pending_min: int = 1
+    unavailable_nodes_min: int = 1
+
+
+DEFAULT_THRESHOLDS = Thresholds()
 
 
 class NodeState(str, Enum):
@@ -60,7 +76,16 @@ class DiagnosisReport(BaseModel):
         default_factory=list,
         description="List of detected anomalies. Empty list if all clusters are healthy.",
     )
-    summary: str = Field(..., min_length=1, max_length=600, description="Concise factual summary of observed anomalies (or healthy state).")
+    summary: str = Field(
+        ...,
+        min_length=1,
+        max_length=1500,
+        description=(
+            "Detailed factual diagnostic summary for an operator covering each inspected cluster, "
+            "detected anomalies and affected resources, and evidence-based root cause without "
+            "remediation recommendations."
+        ),
+    )
 
 
 def envelope(cluster: str, window_s: int, data: dict, missing: list[str]) -> dict:

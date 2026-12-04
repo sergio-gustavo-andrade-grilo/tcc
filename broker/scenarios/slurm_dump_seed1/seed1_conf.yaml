@@ -1,8 +1,0 @@
-job_dump: "/home/sergio/Documents/ufcg/tcc/tcc-repo/broker/scenarios/slurm_dump_seed1/sacct_jobs.csv"
-slurm_conf: "/home/sergio/Documents/ufcg/tcc/tcc-repo/broker/scenarios/slurm_dump_seed1/slurm.conf"
-system: "default"
-considered_partitions: ["standard"]
-sim_start: '2025-01-01T00:00:00'
-sim_end: '2025-01-08T00:00:00'
-initialize: False
-Pdefault: 600

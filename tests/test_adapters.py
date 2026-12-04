@@ -1,0 +1,294 @@
+from pathlib import Path
+
+import httpx
+import pytest
+
+from tcc import baseline
+from tcc import prometheus as prom_mod
+from tcc.adapters import KubernetesAdapter, SlurmAdapter, discover_clusters, get_adapter
+from tcc.schema import ORCHESTRATOR_DIAGNOSES
+
+
+def _mock_prometheus(monkeypatch, resolver):
+    real_client = httpx.Client
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        promql = request.url.params.get("query", "")
+        result = resolver(promql)
+        return httpx.Response(200, json={"status": "success", "data": {"result": result}})
+
+    monkeypatch.setattr(
+        prom_mod.httpx,
+        "Client",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(handler)),
+    )
+
+
+def _sample(labels: dict, value: float = 1.0) -> dict:
+    return {"metric": labels, "value": [1700000000, str(value)]}
+
+
+def test_discover_clusters_and_get_adapter(monkeypatch):
+    def resolver(q: str) -> list[dict]:
+        if q == "count by (cluster) (kube_node_info)":
+            return [_sample({"cluster": "tcc-a"}, 1)]
+        if q == "count by (cluster) (slurm_node_cpus)":
+            return [_sample({"cluster": "hpc-1"}, 2)]
+        return []
+
+    _mock_prometheus(monkeypatch, resolver)
+    clusters = discover_clusters()
+    assert clusters == [
+        {
+            "id": "tcc-a",
+            "orchestrator": "kubernetes",
+            "node_count": 1,
+            "supported_diagnoses": ORCHESTRATOR_DIAGNOSES["kubernetes"],
+        },
+        {
+            "id": "hpc-1",
+            "orchestrator": "slurm",
+            "node_count": 2,
+            "supported_diagnoses": ORCHESTRATOR_DIAGNOSES["slurm"],
+        },
+    ]
+    assert isinstance(get_adapter("tcc-a"), KubernetesAdapter)
+    assert isinstance(get_adapter("hpc-1"), SlurmAdapter)
+    with pytest.raises(ValueError, match="unknown cluster"):
+        get_adapter("missing")
+
+
+def test_kubernetes_adapter_normalizes_nodes_and_overview(monkeypatch):
+    def resolver(q: str) -> list[dict]:
+        if q.startswith("kube_node_info"):
+            return [_sample({"node": "n1"}), _sample({"node": "n2"}), _sample({"node": "n3"})]
+        if "kube_node_status_condition" in q:
+            return [_sample({"node": "n1"}, 1), _sample({"node": "n2"}, 0), _sample({"node": "n3"}, 1)]
+        if q.startswith("kube_node_spec_unschedulable"):
+            return [_sample({"node": "n1"}, 0), _sample({"node": "n2"}, 0), _sample({"node": "n3"}, 1)]
+        if "kube_node_status_capacity" in q and 'resource="cpu"' in q:
+            return [_sample({"node": "n1"}, 16), _sample({"node": "n2"}, 16), _sample({"node": "n3"}, 16)]
+        if "kube_node_status_capacity" in q and 'resource="memory"' in q:
+            return [_sample({"node": "n1"}, 1000), _sample({"node": "n2"}, 1000), _sample({"node": "n3"}, 1000)]
+        if "kube_pod_container_resource_requests" in q and 'resource="cpu"' in q:
+            return [_sample({"node": "n1"}, 12)]
+        if "kube_pod_container_resource_requests" in q and 'resource="memory"' in q:
+            return [_sample({"node": "n1"}, 500)]
+        if "container_cpu_usage_seconds_total" in q:
+            return [_sample({"node": "n1"}, 2)]
+        if "container_memory_working_set_bytes" in q:
+            return [_sample({"node": "n1"}, 250)]
+        if "min_over_time" in q:
+            return [_sample({}, 1)]
+        if "sum by (phase)" in q:
+            return [_sample({"phase": "Running"}, 3), _sample({"phase": "Pending"}, 1)]
+        if "kube_pod_status_unschedulable" in q:
+            return [_sample({}, 1)]
+        return []
+
+    _mock_prometheus(monkeypatch, resolver)
+    adapter = KubernetesAdapter("tcc-a")
+    ov = adapter.overview(window_s=60)
+    data = ov["data"]
+
+    assert ov["data_quality"]["missing_series"] == []
+    assert data["nodes_by_state"] == {"ready": 1, "unavailable": 1, "draining": 1, "unknown": 0}
+    assert data["cpu"]["capacity"] == 48.0
+    assert data["cpu"]["idle"] == 4.0
+    assert data["cpu"]["utilization"] == round(2 / 48, 4)
+    assert data["cpu"]["allocated_ratio"] == 0.25
+    assert data["cpu"]["utilization_vs_allocation_ratio"] == round(round(2 / 48, 4) / 0.25, 4)
+    assert data["cpu"]["max_node_idle"] == 4.0
+    assert data["cpu"]["min_node_cpu_allocated"] == 0.75
+    assert data["cpu"]["max_node_cpu_allocated"] == 0.75
+    assert "max_node_free" not in data["cpu"]
+    assert data["workloads_by_state"]["running"] == 3
+    assert data["workloads_by_state"]["pending"] == 1
+    assert data["unschedulable_pods"] == 1
+    assert data["window_sustained"]["pending_min"] == 1
+
+    all_nodes = {n["id"]: n for n in adapter.list_nodes(window_s=60)["data"]["nodes"]}
+    assert all_nodes["n1"]["cpu_utilization"] == 0.125
+    assert all_nodes["n2"]["cpu_used"] is None
+    assert all_nodes["n2"]["cpu_utilization"] is None
+    assert all_nodes["n2"]["mem_used"] is None
+    assert all_nodes["n2"]["mem_utilization"] is None
+
+    with pytest.raises(ValueError, match="sort_by"):
+        adapter.list_nodes(sort_by="invalid_key")
+
+
+def test_kubernetes_missing_usage_on_node_with_requests_returns_none_and_flags_usage(monkeypatch):
+    def resolver(q: str) -> list[dict]:
+        if q.startswith("kube_node_info"):
+            return [_sample({"node": "n1"}), _sample({"node": "n2"})]
+        if "kube_node_status_condition" in q:
+            return [_sample({"node": "n1"}, 1), _sample({"node": "n2"}, 1)]
+        if q.startswith("kube_node_spec_unschedulable"):
+            return [_sample({"node": "n1"}, 0), _sample({"node": "n2"}, 0)]
+        if "kube_node_status_capacity" in q and 'resource="cpu"' in q:
+            return [_sample({"node": "n1"}, 32), _sample({"node": "n2"}, 32)]
+        if "kube_node_status_capacity" in q and 'resource="memory"' in q:
+            return [_sample({"node": "n1"}, 1000), _sample({"node": "n2"}, 1000)]
+        if "kube_pod_container_resource_requests" in q and 'resource="cpu"' in q:
+            return [_sample({"node": "n1"}, 10), _sample({"node": "n2"}, 26)]
+        if "kube_pod_container_resource_requests" in q and 'resource="memory"' in q:
+            return [_sample({"node": "n1"}, 100), _sample({"node": "n2"}, 500)]
+        # Only n1 has usage metrics; n2 is newly created without usage scraping yet
+        if "container_cpu_usage_seconds_total" in q:
+            return [_sample({"node": "n1"}, 8)]
+        if "container_memory_working_set_bytes" in q:
+            return [_sample({"node": "n1"}, 200)]
+        return []
+
+    _mock_prometheus(monkeypatch, resolver)
+    adapter = KubernetesAdapter("tcc-a")
+    nodes_env = adapter.list_nodes(window_s=30)
+    by_id = {n["id"]: n for n in nodes_env["data"]["nodes"]}
+
+    assert by_id["n2"]["cpu_allocated_ratio"] == 0.8125
+    assert by_id["n2"]["cpu_used"] is None
+    assert by_id["n2"]["cpu_utilization"] is None
+    assert by_id["n2"]["mem_used"] is None
+    assert by_id["n2"]["mem_utilization"] is None
+    assert "usage" in nodes_env["data_quality"]["missing_series"]
+
+    ov = adapter.overview(window_s=30)
+    assert ov["data"]["cpu"]["min_node_cpu_allocated"] == 0.3125
+    assert ov["data"]["cpu"]["max_node_cpu_allocated"] == 0.8125
+    assert ov["data"]["cpu"]["utilization_vs_allocation_ratio"] == round(0.125 / 0.5625, 4)
+    assert ov["data"]["unschedulable_pods"] == 0
+
+
+def test_kubernetes_utilization_vs_allocation_none_when_unallocated(monkeypatch):
+    def resolver(q: str) -> list[dict]:
+        if q.startswith("kube_node_info"):
+            return [_sample({"node": "n1"})]
+        if "kube_node_status_condition" in q:
+            return [_sample({"node": "n1"}, 1)]
+        if "kube_node_status_capacity" in q and 'resource="cpu"' in q:
+            return [_sample({"node": "n1"}, 8)]
+        return []
+
+    _mock_prometheus(monkeypatch, resolver)
+    ov = KubernetesAdapter("tcc-a").overview(window_s=30)
+    assert ov["data"]["cpu"]["allocated_ratio"] == 0.0
+    assert ov["data"]["cpu"]["utilization_vs_allocation_ratio"] is None
+    assert ov["data"]["cpu"]["min_node_cpu_allocated"] == 0.0
+    assert ov["data"]["cpu"]["max_node_cpu_allocated"] == 0.0
+
+
+def test_slurm_adapter_healthy_cluster(monkeypatch):
+    mb = 1024 * 1024
+
+    def resolver(q: str) -> list[dict]:
+        if q.startswith("slurm_node_cpus{"):
+            return [_sample({"node": "compute-1"}, 4), _sample({"node": "compute-2"}, 4)]
+        if q.startswith("slurm_node_cpus_effective{"):
+            return [_sample({"node": "compute-1"}, 4), _sample({"node": "compute-2"}, 4)]
+        if q.startswith("slurm_node_cpus_alloc{"):
+            return [_sample({"node": "compute-1"}, 3), _sample({"node": "compute-2"}, 3)]
+        if q.startswith("slurm_node_cpus_idle{"):
+            return [_sample({"node": "compute-1"}, 1), _sample({"node": "compute-2"}, 1)]
+        if q.startswith("slurm_node_memory_bytes{"):
+            return [_sample({"node": "compute-1"}, 2048), _sample({"node": "compute-2"}, 2048)]
+        if q.startswith("slurm_node_memory_alloc_bytes{"):
+            return [_sample({"node": "compute-1"}, 1024), _sample({"node": "compute-2"}, 1024)]
+        if q.startswith("slurm_nodes{"):
+            return [_sample({}, 2)]
+        if q.startswith("slurm_jobs_pending{"):
+            return [_sample({}, 3)]
+        if q.startswith("slurm_jobs_hold{"):
+            return [_sample({}, 1)]
+        if "slurm_partition_jobs_wait_part_node_limit" in q:
+            return [_sample({}, 1)]
+        if "slurm_jobs_pending" in q and "min_over_time" in q:
+            return [_sample({}, 2)]
+        if "slurm_node_cpus_alloc" in q and "min_over_time" in q:
+            return [_sample({}, 0.75)]
+        return []
+
+    _mock_prometheus(monkeypatch, resolver)
+    adapter = SlurmAdapter("hpc-1")
+    ov = adapter.overview(window_s=45)
+    data = ov["data"]
+
+    assert ov["data_quality"]["missing_series"] == ["usage"]
+    assert data["nodes_by_state"] == {"ready": 2, "unavailable": 0, "draining": 0, "unknown": 0}
+    assert data["cpu"]["idle"] == 2.0
+    assert data["cpu"]["max_node_idle"] == 1.0
+    assert data["cpu"]["utilization_vs_allocation_ratio"] is None
+    assert data["pending_reasons"] == {"hold": 1, "wait_part_node_limit": 1, "other": 1}
+    assert data["memory"]["capacity"] == 4096 * mb
+
+
+def test_slurm_adapter_draining_with_pending_excludes_drained_idle(monkeypatch):
+    def resolver(q: str) -> list[dict]:
+        if q == "count by (cluster) (slurm_node_cpus)":
+            return [_sample({"cluster": "hpc-1"}, 2)]
+        # Real Slurm 25.11 OpenMetrics keeps slurm_node_cpus_effective=4 even on DRAIN/DRAINING nodes
+        if q.startswith("slurm_node_cpus{"):
+            return [_sample({"node": "compute-1"}, 4), _sample({"node": "compute-2"}, 4)]
+        if q.startswith("slurm_node_cpus_effective{"):
+            return [_sample({"node": "compute-1"}, 4), _sample({"node": "compute-2"}, 4)]
+        if q.startswith("slurm_node_cpus_alloc{"):
+            return [_sample({"node": "compute-1"}, 4), _sample({"node": "compute-2"}, 2)]
+        if q.startswith("slurm_node_cpus_idle{"):
+            return [_sample({"node": "compute-1"}, 0), _sample({"node": "compute-2"}, 2)]
+        if q.startswith("slurm_nodes{"):
+            return [_sample({}, 2)]
+        if q.startswith("slurm_nodes_down{"):
+            return [_sample({}, 0)]
+        if q.startswith("slurm_nodes_drain{"):
+            return [_sample({}, 0)]
+        if q.startswith("slurm_nodes_drained{"):
+            return [_sample({}, 0)]
+        if q.startswith("slurm_nodes_draining{"):
+            return [_sample({}, 1)]
+        if q.startswith("slurm_jobs_running{"):
+            return [_sample({}, 2)]
+        if q.startswith("slurm_jobs_pending{"):
+            return [_sample({}, 1)]
+        if q.startswith("slurm_jobs_hold{"):
+            return [_sample({}, 0)]
+        if "slurm_jobs_pending" in q and "min_over_time" in q:
+            return [_sample({}, 1)]
+        if "slurm_nodes_draining" in q and "min_over_time" in q:
+            return [_sample({}, 1)]
+        if "slurm_node_cpus_alloc" in q and "min_over_time" in q:
+            return [_sample({}, 0.75)]
+        return []
+
+    _mock_prometheus(monkeypatch, resolver)
+    adapter = SlurmAdapter("hpc-1")
+    ov = adapter.overview(window_s=45)
+    data = ov["data"]
+
+    assert ov["data_quality"]["missing_series"] == ["node_state", "usage"]
+    assert data["nodes_by_state"] == {"ready": 1, "unavailable": 0, "draining": 1, "unknown": 0}
+    # Must NOT expose compute-2's 2 idle CPUs as available for scheduling
+    assert data["cpu"]["idle"] is None
+    assert data["cpu"]["max_node_idle"] is None
+    assert data["window_sustained"]["unavailable_or_draining_nodes_min"] == 1
+
+    nodes = adapter.list_nodes(window_s=45)["data"]["nodes"]
+    assert all(n["state"] == "unknown" for n in nodes)
+
+    # End-to-end deterministic analysis emits ONLY capacity_unavailable (no false stranded_capacity)
+    findings = baseline.analyze_cluster("hpc-1", window_s=45)
+    assert [(f.cluster, f.classification) for f in findings] == [("hpc-1", "capacity_unavailable")]
+
+
+def test_captured_slurm_fixtures_verify_openmetrics_semantics():
+    fixtures = Path(__file__).parent / "fixtures"
+    drain_text = (fixtures / "slurm_metrics_nodes_drain.txt").read_text(encoding="utf-8")
+    draining_text = (fixtures / "slurm_metrics_nodes_draining.txt").read_text(encoding="utf-8")
+
+    # Even when compute-2 is drained/draining, slurm_node_cpus_effective remains 4
+    assert 'slurm_node_cpus_effective{node="compute-2"} 4' in drain_text
+    assert "slurm_nodes_drained 1" in drain_text
+    assert "slurm_nodes_draining 0" in drain_text
+
+    assert 'slurm_node_cpus_effective{node="compute-2"} 4' in draining_text
+    assert "slurm_nodes_drain 0" in draining_text
+    assert "slurm_nodes_draining 1" in draining_text

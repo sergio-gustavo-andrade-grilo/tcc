@@ -78,7 +78,7 @@ class KubernetesAdapter(ClusterAdapter):
         return {s["labels"]["node"]: s["value"]
                 for s in prometheus.query(promql) if "node" in s["labels"]}
 
-    def _nodes(self, window_s: int) -> tuple[list[dict], list[str]]:
+    def _nodes(self, window_s: int) -> tuple[list[dict], list[str], int]:
         c, w = _selector(self.cluster), f"{window_s}s"
         names = sorted(s["labels"]["node"] for s in prometheus.query(f"kube_node_info{{{c}}}")
                        if "node" in s["labels"])
@@ -94,11 +94,9 @@ class KubernetesAdapter(ClusterAdapter):
         # Window-sustained minimum pending pods (avoids transient scheduling bursts)
         pending_min = _scalar(f'min_over_time(sum(kube_pod_status_phase{{{c},phase="Pending"}})[{w}:15s])')
 
-        missing = []
+        missing: list[str] = []
         if names and not cpu_cap:
             missing.append("node_capacity")
-        if cpu_req and not cpu_use:
-            missing.append("usage")
 
         nodes = []
         for n in names:
@@ -111,18 +109,29 @@ class KubernetesAdapter(ClusterAdapter):
                 state = NodeState.DRAINING
             else:
                 state = NodeState.READY
+
+            cu = cpu_use.get(n)
+            mu = mem_use.get(n)
+            has_requests = cpu_req.get(n, 0.0) > 0.0 or mem_req.get(n, 0.0) > 0.0
+            if has_requests and (cu is None or mu is None) and "usage" not in missing:
+                missing.append("usage")
+
             nodes.append({
                 "id": n,
                 "state": state.value,
                 "cpu_capacity": cpu_cap.get(n),
-                "cpu_used": round(cpu_use.get(n, 0.0), 4),
-                "cpu_utilization": _ratio(cpu_use.get(n, 0.0), cpu_cap.get(n)),
+                "cpu_used": round(cu, 4) if cu is not None else None,
+                "cpu_utilization": _ratio(cu, cpu_cap.get(n)),
                 "cpu_allocated_ratio": _ratio(cpu_req.get(n, 0.0), cpu_cap.get(n)),
                 "mem_capacity": mem_cap.get(n),
-                "mem_used": mem_use.get(n, 0.0),
-                "mem_utilization": _ratio(mem_use.get(n, 0.0), mem_cap.get(n)),
+                "mem_used": mu if mu is not None else None,
+                "mem_utilization": _ratio(mu, mem_cap.get(n)),
                 "mem_allocated_ratio": _ratio(mem_req.get(n, 0.0), mem_cap.get(n)),
             })
+
+        if (cpu_req or mem_req) and not cpu_use and "usage" not in missing:
+            missing.append("usage")
+
         return nodes, missing, int(pending_min or 0)
 
     def overview(self, window_s: int = 300) -> dict:
@@ -140,11 +149,39 @@ class KubernetesAdapter(ClusterAdapter):
         cpu_req = sum((n["cpu_allocated_ratio"] or 0) * (n["cpu_capacity"] or 0) for n in nodes)
         mem_req = sum((n["mem_allocated_ratio"] or 0) * (n["mem_capacity"] or 0) for n in nodes)
 
+        ready_node_idle = [
+            round(n["cpu_capacity"] * (1.0 - (n["cpu_allocated_ratio"] or 0.0)), 4)
+            for n in nodes
+            if n["state"] == NodeState.READY.value and n["cpu_capacity"] is not None
+        ]
+        if ready_node_idle:
+            cpu_idle: float | None = round(sum(ready_node_idle), 4)
+            max_node_idle: float | None = max(ready_node_idle)
+        elif nodes:
+            cpu_idle = 0.0
+            max_node_idle = 0.0
+        else:
+            cpu_idle = None
+            max_node_idle = None
+
+        ready_allocs = [
+            n["cpu_allocated_ratio"]
+            for n in nodes
+            if n["state"] == NodeState.READY.value and n["cpu_allocated_ratio"] is not None
+        ]
+        min_node_cpu_allocated = min(ready_allocs) if ready_allocs else None
+        max_node_cpu_allocated = max(ready_allocs) if ready_allocs else None
+
+        c = _selector(self.cluster)
         phases = {s.value: 0 for s in WorkloadState}
-        for s in prometheus.query(f"sum by (phase) (kube_pod_status_phase{{{_selector(self.cluster)}}})"):
+        for s in prometheus.query(f"sum by (phase) (kube_pod_status_phase{{{c}}})"):
             phase = s["labels"].get("phase", "").lower()
             if phase in phases:
                 phases[phase] = int(s["value"])
+        unschedulable_pods = int(_scalar(f"sum(kube_pod_status_unschedulable{{{c}}})") or 0)
+
+        cpu_util = _ratio(cpu_use, cpu_cap)
+        cpu_alloc_ratio = _ratio(cpu_req, cpu_cap)
 
         data = {
             "orchestrator": self.orchestrator,
@@ -153,13 +190,13 @@ class KubernetesAdapter(ClusterAdapter):
             "cpu": {
                 "capacity": cpu_cap,
                 "used": cpu_use,
-                "utilization": _ratio(cpu_use, cpu_cap),
-                "allocated_ratio": _ratio(cpu_req, cpu_cap),
-                "max_node_free": max(
-                    ((n["cpu_capacity"] or 0) * (1 - (n["cpu_allocated_ratio"] or 0))
-                     for n in nodes if n["state"] == NodeState.READY.value),
-                    default=0.0,
-                ),
+                "idle": cpu_idle,
+                "utilization": cpu_util,
+                "allocated_ratio": cpu_alloc_ratio,
+                "utilization_vs_allocation_ratio": _ratio(cpu_util, cpu_alloc_ratio),
+                "max_node_idle": max_node_idle,
+                "min_node_cpu_allocated": min_node_cpu_allocated,
+                "max_node_cpu_allocated": max_node_cpu_allocated,
             },
             "memory": {
                 "capacity": mem_cap,
@@ -168,6 +205,7 @@ class KubernetesAdapter(ClusterAdapter):
                 "allocated_ratio": _ratio(mem_req, mem_cap),
             },
             "workloads_by_state": phases,
+            "unschedulable_pods": unschedulable_pods,
             "window_sustained": {
                 "pending_min": pending_sustained,
             },
@@ -192,7 +230,26 @@ class SlurmAdapter(ClusterAdapter):
         return {s["labels"]["node"]: s["value"]
                 for s in prometheus.query(promql) if "node" in s["labels"]}
 
-    def _nodes(self, window_s: int) -> tuple[list[dict], list[str]]:
+    def _cluster_node_counts(self, node_count_fallback: int) -> tuple[int, int, int, int, int]:
+        c = _selector(self.cluster)
+        n_total = int(_scalar(f"slurm_nodes{{{c}}}") or node_count_fallback)
+        n_down = int(_scalar(f"slurm_nodes_down{{{c}}}") or 0)
+        n_drain = int(_scalar(f"slurm_nodes_drain{{{c}}}") or 0)
+        n_drained = int(_scalar(f"slurm_nodes_drained{{{c}}}") or 0)
+        n_draining = int(_scalar(f"slurm_nodes_draining{{{c}}}") or 0)
+
+        # In Slurm 25.11 OpenMetrics, an idle drained node sets drain=1, drained=1, draining=0;
+        # a draining node with active jobs sets drain=0, drained=0, draining=1.
+        unavailable_now = n_down + n_drained
+        draining_now = n_draining if n_draining > 0 else max(0, n_drain - n_drained)
+        ready_now = max(0, n_total - unavailable_now - draining_now)
+        return n_total, unavailable_now, draining_now, ready_now, n_drain
+
+    def _nodes(
+        self,
+        window_s: int,
+        unavail_or_draining_now: int | None = None,
+    ) -> tuple[list[dict], list[str]]:
         c, w = _selector(self.cluster), f"{window_s}s"
         cpu_cap = self._by_node(f"slurm_node_cpus{{{c}}}")
         cpu_eff = self._by_node(f"slurm_node_cpus_effective{{{c}}}")
@@ -201,14 +258,20 @@ class SlurmAdapter(ClusterAdapter):
         mem_cap_mb = self._by_node(f"slurm_node_memory_bytes{{{c}}}")
         mem_alloc_mb = self._by_node(f"slurm_node_memory_alloc_bytes{{{c}}}")
 
-        # Sustained window indicators per node
         eff_max = self._by_node(f"max_over_time(slurm_node_cpus_effective{{{c}}}[{w}:15s])")
         alloc_min = self._by_node(f"min_over_time(slurm_node_cpus_alloc{{{c}}}[{w}:15s])")
 
+        if unavail_or_draining_now is None:
+            _, unavailable_now, draining_now, _, _ = self._cluster_node_counts(len(cpu_cap))
+            unavail_or_draining_now = unavailable_now + draining_now
+
         # Slurm native OpenMetrics exposes allocation/utilization but not per-job RSS usage
+        # and exposes drain/down states only at the cluster aggregate level (not per node).
         missing = ["usage"]
         if not cpu_cap:
             missing.append("node_capacity")
+        if unavail_or_draining_now > 0:
+            missing.append("node_state")
 
         nodes = []
         for n in sorted(cpu_cap.keys()):
@@ -219,9 +282,10 @@ class SlurmAdapter(ClusterAdapter):
             m_cap = (mem_cap_mb[n] * _MB_TO_BYTES) if n in mem_cap_mb else None
             m_alloc = (mem_alloc_mb.get(n, 0.0) * _MB_TO_BYTES) if m_cap is not None else None
 
-            # In Slurm OpenMetrics, drained/down nodes drop effective CPUs to 0 while configured CPUs > 0
             if cap and (eff is not None and eff == 0):
                 state = NodeState.UNAVAILABLE
+            elif unavail_or_draining_now > 0:
+                state = NodeState.UNKNOWN
             else:
                 state = NodeState.READY
 
@@ -231,7 +295,7 @@ class SlurmAdapter(ClusterAdapter):
                 "cpu_capacity": cap,
                 "cpu_effective": eff,
                 "cpu_allocated": alloc,
-                "cpu_idle": idle,
+                "cpu_idle": idle if state == NodeState.READY else None,
                 "cpu_used": None,
                 "cpu_utilization": None,
                 "cpu_allocated_ratio": _ratio(alloc, cap),
@@ -246,17 +310,13 @@ class SlurmAdapter(ClusterAdapter):
 
     def overview(self, window_s: int = 300) -> dict:
         c, w = _selector(self.cluster), f"{window_s}s"
-        nodes, missing = self._nodes(window_s)
+        n_total, unavailable_now, draining_now, ready_now, _ = self._cluster_node_counts(0)
+        unavail_or_draining_now = unavailable_now + draining_now
 
-        n_total = int(_scalar(f"slurm_nodes{{{c}}}") or len(nodes))
-        n_down = int(_scalar(f"slurm_nodes_down{{{c}}}") or 0)
-        n_drain = int(_scalar(f"slurm_nodes_drain{{{c}}}") or 0)
-        n_drained = int(_scalar(f"slurm_nodes_drained{{{c}}}") or 0)
-        n_draining = int(_scalar(f"slurm_nodes_draining{{{c}}}") or 0)
-
-        unavailable_now = n_down + n_drained
-        draining_now = n_draining if n_draining > 0 else max(0, n_drain - n_drained)
-        ready_now = max(0, n_total - unavailable_now - draining_now)
+        nodes, missing = self._nodes(window_s, unavail_or_draining_now=unavail_or_draining_now)
+        if n_total == 0:
+            n_total = len(nodes)
+            ready_now = max(0, n_total - unavail_or_draining_now)
 
         by_state = {
             NodeState.READY.value: ready_now,
@@ -267,7 +327,21 @@ class SlurmAdapter(ClusterAdapter):
 
         cpu_cap = sum(n["cpu_capacity"] for n in nodes if n["cpu_capacity"] is not None) or None
         cpu_alloc = sum(n["cpu_allocated"] for n in nodes)
-        cpu_idle = sum(n["cpu_idle"] for n in nodes if n["state"] == NodeState.READY.value)
+
+        # Do not count idle CPUs on DRAIN/DOWN nodes as schedulable capacity.
+        # Because Slurm OpenMetrics lacks per-node state labels, per-node idle attribution
+        # is only exact when all nodes are ready or when zero nodes are ready.
+        if unavail_or_draining_now == 0:
+            ready_idles = [n["cpu_idle"] for n in nodes if n["cpu_idle"] is not None]
+            cpu_idle: float | None = sum(ready_idles) if nodes else None
+            max_node_idle: float | None = max(ready_idles, default=0.0) if nodes else None
+        elif ready_now == 0:
+            cpu_idle = 0.0
+            max_node_idle = 0.0
+        else:
+            cpu_idle = None
+            max_node_idle = None
+
         mem_cap = sum(n["mem_capacity"] for n in nodes if n["mem_capacity"] is not None) or None
         mem_alloc = sum(
             (n["mem_allocated_ratio"] or 0.0) * (n["mem_capacity"] or 0.0) for n in nodes
@@ -279,19 +353,29 @@ class SlurmAdapter(ClusterAdapter):
         jobs_hold = int(_scalar(f"slurm_jobs_hold{{{c}}}") or 0)
         jobs_failed = int(_scalar(f"slurm_jobs_failed{{{c}}}") or 0)
         jobs_completed = int(_scalar(f"slurm_jobs_completed{{{c}}}") or 0)
-        # Non-held pending jobs indicate genuine resource/priority wait
         effective_pending = max(0, jobs_pending - jobs_hold)
+
+        wait_part_node_limit = int(_scalar(f"sum(slurm_partition_jobs_wait_part_node_limit{{{c}}})") or 0)
+        pending_reasons: dict[str, int] = {}
+        if jobs_hold > 0:
+            pending_reasons["hold"] = jobs_hold
+        if wait_part_node_limit > 0:
+            pending_reasons["wait_part_node_limit"] = wait_part_node_limit
+        other_pending = max(0, effective_pending - wait_part_node_limit)
+        if other_pending > 0:
+            pending_reasons["other"] = other_pending
 
         # Window-sustained aggregates (minimum over window_s)
         pending_min = _scalar(
             f"min_over_time((slurm_jobs_pending{{{c}}} - slurm_jobs_hold{{{c}}})[{w}:15s])"
         )
         unavail_min = _scalar(
-            f"min_over_time((slurm_nodes_down{{{c}}} + slurm_nodes_drain{{{c}}})[{w}:15s])"
+            f"min_over_time((slurm_nodes_down{{{c}}} + slurm_nodes_drained{{{c}}} + slurm_nodes_draining{{{c}}})[{w}:15s])"
         )
         alloc_ratio_min = _scalar(
             f"min_over_time((sum(slurm_node_cpus_alloc{{{c}}}) / sum(slurm_node_cpus{{{c}}}))[{w}:15s])"
         )
+        cpu_alloc_ratio = _ratio(cpu_alloc, cpu_cap)
 
         data = {
             "orchestrator": self.orchestrator,
@@ -303,11 +387,9 @@ class SlurmAdapter(ClusterAdapter):
                 "idle": cpu_idle,
                 "used": None,
                 "utilization": None,
-                "allocated_ratio": _ratio(cpu_alloc, cpu_cap),
-                "max_node_idle": max(
-                    (n["cpu_idle"] for n in nodes if n["state"] == NodeState.READY.value),
-                    default=0.0,
-                ),
+                "allocated_ratio": cpu_alloc_ratio,
+                "utilization_vs_allocation_ratio": None,
+                "max_node_idle": max_node_idle,
             },
             "memory": {
                 "capacity": mem_cap,
@@ -322,10 +404,11 @@ class SlurmAdapter(ClusterAdapter):
                 WorkloadState.FAILED.value: jobs_failed,
                 WorkloadState.UNKNOWN.value: jobs_hold,
             },
+            "pending_reasons": pending_reasons,
             "window_sustained": {
                 "pending_min": int(pending_min) if pending_min is not None else effective_pending,
-                "unavailable_or_draining_nodes_min": int(unavail_min) if unavail_min is not None else (n_down + n_drain),
-                "cpu_allocated_ratio_min": round(alloc_ratio_min, 4) if alloc_ratio_min is not None else _ratio(cpu_alloc, cpu_cap),
+                "unavailable_or_draining_nodes_min": int(unavail_min) if unavail_min is not None else unavail_or_draining_now,
+                "cpu_allocated_ratio_min": round(alloc_ratio_min, 4) if alloc_ratio_min is not None else cpu_alloc_ratio,
             },
         }
         return envelope(self.cluster, window_s, data, missing)
