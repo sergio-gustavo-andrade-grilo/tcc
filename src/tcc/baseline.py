@@ -3,10 +3,14 @@
 Serves as the non-LLM baseline arm in the evaluation harness.
 """
 from tcc.adapters import discover_clusters, get_adapter
-from tcc.schema import DiagnosisReport, Finding
+from tcc.schema import DEFAULT_THRESHOLDS, DiagnosisReport, Finding, Thresholds
 
 
-def analyze_cluster(cluster: str, window_s: int = 300) -> list[Finding]:
+def analyze_cluster(
+    cluster: str,
+    window_s: int = 300,
+    thresholds: Thresholds = DEFAULT_THRESHOLDS,
+) -> list[Finding]:
     adapter = get_adapter(cluster)
     env = adapter.overview(window_s=window_s)
     data = env["data"]
@@ -29,8 +33,8 @@ def analyze_cluster(cluster: str, window_s: int = 300) -> list[Finding]:
                 "over_provisioned" in supported
                 and cpu_alloc is not None
                 and cpu_util is not None
-                and cpu_alloc >= 0.70
-                and cpu_util < 0.25
+                and cpu_alloc >= thresholds.over_provisioned_alloc_min
+                and cpu_util < thresholds.over_provisioned_util_max
             ):
                 findings.append(
                     Finding(
@@ -46,8 +50,8 @@ def analyze_cluster(cluster: str, window_s: int = 300) -> list[Finding]:
                 )
 
             if "under_provisioned" in supported and (
-                (cpu_util is not None and cpu_util >= 0.85)
-                or (mem_util is not None and mem_util >= 0.85)
+                (cpu_util is not None and cpu_util >= thresholds.under_provisioned_util_min)
+                or (mem_util is not None and mem_util >= thresholds.under_provisioned_util_min)
             ):
                 findings.append(
                     Finding(
@@ -63,29 +67,38 @@ def analyze_cluster(cluster: str, window_s: int = 300) -> list[Finding]:
                 )
 
     # 2. Cluster-level unavailable / draining capacity
-    if "capacity_unavailable" in supported:
-        unavail_min = sustained.get("unavailable_or_draining_nodes_min", 0)
-        if unavail_min >= 1:
-            findings.append(
-                Finding(
-                    cluster=cluster,
-                    scope="cluster",
-                    resource=cluster,
-                    classification="capacity_unavailable",
-                    evidence={
-                        "unavailable_or_draining_nodes_min": unavail_min,
-                        "nodes_by_state": str(data["nodes_by_state"]),
-                    },
-                )
+    unavail_min = sustained.get("unavailable_or_draining_nodes_min")
+    if unavail_min is None:
+        unavail_min = 0
+    if "capacity_unavailable" in supported and unavail_min >= thresholds.unavailable_nodes_min:
+        findings.append(
+            Finding(
+                cluster=cluster,
+                scope="cluster",
+                resource=cluster,
+                classification="capacity_unavailable",
+                evidence={
+                    "unavailable_or_draining_nodes_min": unavail_min,
+                    "nodes_by_state": str(data["nodes_by_state"]),
+                },
             )
+        )
 
     # 3. Cluster-level capacity pressure vs. stranded capacity
-    pending_min = sustained.get("pending_min", 0)
-    alloc_ratio = data["cpu"].get("allocated_ratio") or 0.0
-    alloc_min = sustained.get("cpu_allocated_ratio_min") or alloc_ratio
+    pending_min = sustained.get("pending_min")
+    if pending_min is None:
+        pending_min = 0
+    alloc_ratio = data["cpu"].get("allocated_ratio")
+    if alloc_ratio is None:
+        alloc_ratio = 0.0
+    alloc_min = (
+        sustained["cpu_allocated_ratio_min"]
+        if sustained.get("cpu_allocated_ratio_min") is not None
+        else alloc_ratio
+    )
 
-    if pending_min >= 1:
-        if "capacity_pressure" in supported and (alloc_ratio >= 0.85 or alloc_min >= 0.85):
+    if pending_min >= thresholds.pending_min:
+        if "capacity_pressure" in supported and alloc_min >= thresholds.capacity_pressure_alloc_min:
             findings.append(
                 Finding(
                     cluster=cluster,
@@ -99,13 +112,14 @@ def analyze_cluster(cluster: str, window_s: int = 300) -> list[Finding]:
                     },
                 )
             )
-        elif "stranded_capacity" in supported and alloc_ratio < 0.85:
+        elif (
+            "stranded_capacity" in supported
+            and alloc_ratio < thresholds.capacity_pressure_alloc_min
+            and unavail_min < thresholds.unavailable_nodes_min
+        ):
             idle_total = data["cpu"].get("idle")
-            if idle_total is None:
-                cap = data["cpu"].get("capacity") or 0.0
-                idle_total = cap * (1.0 - alloc_ratio)
-            max_idle = data["cpu"].get("max_node_idle", data["cpu"].get("max_node_free", 0.0))
-            if idle_total >= 2 and max_idle < 2:
+            max_idle = data["cpu"].get("max_node_idle")
+            if idle_total is not None and idle_total > 0:
                 findings.append(
                     Finding(
                         cluster=cluster,
@@ -124,11 +138,15 @@ def analyze_cluster(cluster: str, window_s: int = 300) -> list[Finding]:
     return findings
 
 
-def run_deterministic(clusters: list[str] | None = None, window_s: int = 300) -> DiagnosisReport:
+def run_deterministic(
+    clusters: list[str] | None = None,
+    window_s: int = 300,
+    thresholds: Thresholds = DEFAULT_THRESHOLDS,
+) -> DiagnosisReport:
     target_clusters = clusters or [c["id"] for c in discover_clusters()]
     all_findings: list[Finding] = []
     for cid in target_clusters:
-        all_findings.extend(analyze_cluster(cid, window_s=window_s))
+        all_findings.extend(analyze_cluster(cid, window_s=window_s, thresholds=thresholds))
     summary = (
         f"Detected {len(all_findings)} anomalies across {len(target_clusters)} cluster(s)."
         if all_findings

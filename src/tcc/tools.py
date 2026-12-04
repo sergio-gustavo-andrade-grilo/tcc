@@ -26,7 +26,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "get_cluster_overview",
-            "description": "Nodes by state, CPU/memory metrics, workloads by state, and window_sustained values for one cluster.",
+            "description": "Nodes by state, CPU/memory metrics (including utilization_vs_allocation_ratio and node allocation spread), workloads by state, queue/unschedulable signals, and window_sustained values for one cluster.",
             "parameters": {
                 "type": "object",
                 "properties": {"cluster": _CLUSTER, "window_s": _WINDOW},
@@ -76,8 +76,36 @@ def _list_nodes(cluster: str, state: str | None = None, sort_by: str = "cpu_allo
     return get_adapter(cluster).list_nodes(state, sort_by, limit, window_s)
 
 
-def validate_diagnosis(args: dict) -> DiagnosisReport:
-    return DiagnosisReport.model_validate(args)
+def validate_diagnosis(
+    args: dict,
+    supported_by_cluster: dict[str, set[str] | list[str]] | None = None,
+) -> DiagnosisReport:
+    """Validate structured diagnosis schema and per-cluster orchestrator classifications."""
+    report = DiagnosisReport.model_validate(args)
+    if not report.findings:
+        return report
+
+    if supported_by_cluster is None:
+        try:
+            clusters = discover_clusters()
+        except PrometheusError as error:
+            raise ValueError(f"cannot verify supported_diagnoses for cluster: {error}") from error
+        allowed_map = {c["id"]: set(c["supported_diagnoses"]) for c in clusters}
+    else:
+        allowed_map = {k: set(v) for k, v in supported_by_cluster.items()}
+
+    for finding in report.findings:
+        allowed = allowed_map.get(finding.cluster)
+        if allowed is None:
+            raise ValueError(
+                f"unknown cluster '{finding.cluster}'; known clusters: {sorted(allowed_map)}"
+            )
+        if finding.classification not in allowed:
+            raise ValueError(
+                f"classification '{finding.classification}' is not supported by cluster "
+                f"'{finding.cluster}' (supported: {sorted(allowed)})"
+            )
+    return report
 
 
 _DISPATCH = {

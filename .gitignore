@@ -1,5 +1,6 @@
 data/raw/
 data/processed/
+.generated/
 infra/kwok/.generated/
 infra/slurm/.generated/
 infra/slurm/credentials/munge/munge.key

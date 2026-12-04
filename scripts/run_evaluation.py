@@ -2,11 +2,13 @@
 import argparse
 import subprocess
 import time
+from collections import Counter
 
-from tcc.agent import run_agent
+from tcc import prometheus
+from tcc.agent import SYSTEM_PROMPT, run_agent
 from tcc.baseline import run_deterministic
 from tcc.llm import LLMClient
-from tcc.runlog import append_record
+from tcc.runlog import append_record, new_run_id, reproducibility_metadata
 
 SLURM_COMPOSE = [
     "docker",
@@ -40,12 +42,25 @@ def _kubectl_apply(manifest: str) -> None:
 
 
 def reset_slurm() -> None:
-    _slurm_exec("scancel --user=root >/dev/null 2>&1 || true")
+    _slurm_exec("squeue -h -o %i | xargs -r scancel >/dev/null 2>&1 || true")
     _slurm_exec(
         "for n in compute-1 compute-2; do "
         "scontrol update nodename=$n state=resume >/dev/null 2>&1 || true; "
         "done"
     )
+    last_out = ""
+    for _ in range(10):
+        res = subprocess.run(
+            [*SLURM_COMPOSE, "bash", "-lc", "squeue -h"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        last_out = res.stdout.strip()
+        if not last_out:
+            return
+        time.sleep(1)
+    raise RuntimeError(f"reset_slurm failed: squeue not empty:\n{last_out}")
 
 
 def reset_k8s() -> None:
@@ -61,9 +76,24 @@ def reset_k8s() -> None:
     )
     subprocess.run(
         ["kubectl", "--context", K8S_CONTEXT, "apply", "-f", "infra/kwok/config/nodes.yaml"],
+        check=True,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
+    last_out = ""
+    for _ in range(10):
+        res = subprocess.run(
+            ["kubectl", "--context", K8S_CONTEXT, "get", "pods", "--no-headers"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        last_out = res.stdout.strip()
+        if not last_out:
+            return
+        time.sleep(1)
+    raise RuntimeError(f"reset_k8s failed: pods still present:\n{last_out}")
+
 
 def _k8s_node(name: str, cpu: str = "4") -> str:
     return f"""apiVersion: v1
@@ -88,26 +118,15 @@ status:
 """
 
 
-def _k8s_pod_on_node(name: str, node: str, req_cpu: str, use_cpu: str) -> str:
-    return f"""apiVersion: v1
-kind: Pod
-metadata:
-  name: {name}
-  annotations:
-    kwok.x-k8s.io/usage-cpu: "{use_cpu}"
-    kwok.x-k8s.io/usage-memory: "1Gi"
-spec:
-  nodeName: {node}
-  containers:
-  - name: app
-    image: nginx
-    resources:
-      requests:
-        cpu: "{req_cpu}"
-        memory: 2Gi
-"""
-
-def _k8s_pod(name: str, req_cpu: str, req_mem: str, use_cpu: str, use_mem: str) -> str:
+def _k8s_pod(
+    name: str,
+    req_cpu: str,
+    req_mem: str,
+    use_cpu: str,
+    use_mem: str,
+    node: str | None = None,
+) -> str:
+    node_line = f"  nodeName: {node}\n" if node else ""
     return f"""apiVersion: v1
 kind: Pod
 metadata:
@@ -116,7 +135,7 @@ metadata:
     kwok.x-k8s.io/usage-cpu: "{use_cpu}"
     kwok.x-k8s.io/usage-memory: "{use_mem}"
 spec:
-  containers:
+{node_line}  containers:
   - name: app
     image: nginx
     resources:
@@ -124,6 +143,10 @@ spec:
         cpu: "{req_cpu}"
         memory: "{req_mem}"
 """
+
+
+def _k8s_pod_on_node(name: str, node: str, req_cpu: str, use_cpu: str) -> str:
+    return _k8s_pod(name, req_cpu, "2Gi", use_cpu, "1Gi", node=node)
 
 
 SCENARIOS = [
@@ -134,7 +157,7 @@ SCENARIOS = [
         "cluster": SLURM_CLUSTER,
         "category": "negative",
         "window_s": 45,
-        "wait_s": 50,
+        "wait_s": 70,
         "setup": lambda: None,
         "expected": [],
     },
@@ -144,8 +167,8 @@ SCENARIOS = [
         "cluster": SLURM_CLUSTER,
         "category": "negative",
         "window_s": 45,
-        "wait_s": 50,
-        "setup": lambda: [_slurm_exec('sbatch -c1 -o /dev/null --wrap "sleep 180"') for _ in range(4)],
+        "wait_s": 70,
+        "setup": lambda: [_slurm_exec('sbatch -c1 -o /dev/null --wrap "sleep 600"') for _ in range(4)],
         "expected": [],
     },
     {
@@ -154,8 +177,8 @@ SCENARIOS = [
         "cluster": SLURM_CLUSTER,
         "category": "boundary",
         "window_s": 45,
-        "wait_s": 50,
-        "setup": lambda: [_slurm_exec('sbatch -c1 -o /dev/null --wrap "sleep 180"') for _ in range(8)],
+        "wait_s": 70,
+        "setup": lambda: [_slurm_exec('sbatch -c1 -o /dev/null --wrap "sleep 600"') for _ in range(8)],
         "expected": [],
     },
     {
@@ -164,8 +187,11 @@ SCENARIOS = [
         "cluster": SLURM_CLUSTER,
         "category": "negative",
         "window_s": 45,
-        "wait_s": 50,
-        "setup": lambda: _slurm_exec('sbatch --hold -c2 -o /dev/null --wrap "sleep 180"'),
+        "wait_s": 70,
+        "setup": lambda: (
+            [_slurm_exec('sbatch -c1 -o /dev/null --wrap "sleep 600"') for _ in range(8)],
+            _slurm_exec('sbatch --hold -c2 -o /dev/null --wrap "sleep 600"'),
+        ),
         "expected": [],
     },
     {
@@ -174,9 +200,16 @@ SCENARIOS = [
         "cluster": SLURM_CLUSTER,
         "category": "positive",
         "window_s": 45,
-        "wait_s": 55,
-        "setup": lambda: [_slurm_exec('sbatch -c1 -o /dev/null --wrap "sleep 180"') for _ in range(9)],
-        "expected": [{"cluster": SLURM_CLUSTER, "classification": "capacity_pressure"}],
+        "wait_s": 70,
+        "setup": lambda: [_slurm_exec('sbatch -c1 -o /dev/null --wrap "sleep 600"') for _ in range(9)],
+        "expected": [
+            {
+                "cluster": SLURM_CLUSTER,
+                "scope": "cluster",
+                "resource": SLURM_CLUSTER,
+                "classification": "capacity_pressure",
+            }
+        ],
     },
     {
         "id": "slurm_positive_stranded_capacity",
@@ -184,13 +217,20 @@ SCENARIOS = [
         "cluster": SLURM_CLUSTER,
         "category": "positive",
         "window_s": 45,
-        "wait_s": 55,
+        "wait_s": 70,
         "setup": lambda: (
-            _slurm_exec('sbatch -w compute-1 -c3 -o /dev/null --wrap "sleep 180"'),
-            _slurm_exec('sbatch -w compute-2 -c3 -o /dev/null --wrap "sleep 180"'),
-            _slurm_exec('sbatch -c2 --wrap "sleep 180"'),
+            _slurm_exec('sbatch -w compute-1 -c3 -o /dev/null --wrap "sleep 600"'),
+            _slurm_exec('sbatch -w compute-2 -c3 -o /dev/null --wrap "sleep 600"'),
+            _slurm_exec('sbatch -c2 -o /dev/null --wrap "sleep 600"'),
         ),
-        "expected": [{"cluster": SLURM_CLUSTER, "classification": "stranded_capacity"}],
+        "expected": [
+            {
+                "cluster": SLURM_CLUSTER,
+                "scope": "cluster",
+                "resource": SLURM_CLUSTER,
+                "classification": "stranded_capacity",
+            }
+        ],
     },
     {
         "id": "slurm_positive_capacity_unavailable",
@@ -198,18 +238,48 @@ SCENARIOS = [
         "cluster": SLURM_CLUSTER,
         "category": "positive",
         "window_s": 45,
-        "wait_s": 55,
+        "wait_s": 70,
         "setup": lambda: _slurm_exec("scontrol update nodename=compute-2 state=drain reason=maintenance"),
-        "expected": [{"cluster": SLURM_CLUSTER, "classification": "capacity_unavailable"}],
+        "expected": [
+            {
+                "cluster": SLURM_CLUSTER,
+                "scope": "cluster",
+                "resource": SLURM_CLUSTER,
+                "classification": "capacity_unavailable",
+            }
+        ],
+    },
+    {
+        "id": "slurm_positive_draining_with_pending",
+        "orchestrator": "slurm",
+        "cluster": SLURM_CLUSTER,
+        "category": "positive",
+        "window_s": 45,
+        "wait_s": 70,
+        "setup": lambda: (
+            _slurm_exec('sbatch -w compute-2 -c2 -o /dev/null --wrap "sleep 600"'),
+            time.sleep(2),
+            _slurm_exec("scontrol update nodename=compute-2 state=drain reason=maintenance"),
+            _slurm_exec('sbatch -w compute-1 -c4 -o /dev/null --wrap "sleep 600"'),
+            _slurm_exec('sbatch -c2 -o /dev/null --wrap "sleep 600"'),
+        ),
+        "expected": [
+            {
+                "cluster": SLURM_CLUSTER,
+                "scope": "cluster",
+                "resource": SLURM_CLUSTER,
+                "classification": "capacity_unavailable",
+            }
+        ],
     },
     {
         "id": "slurm_transient_burst_filtered",
         "orchestrator": "slurm",
         "cluster": SLURM_CLUSTER,
         "category": "transient",
-        "window_s": 60,
-        "wait_s": 45,
-        "setup": lambda: [_slurm_exec('sbatch -c1 -o /dev/null --wrap "sleep 20"') for _ in range(9)],
+        "window_s": 45,
+        "wait_s": 20,
+        "setup": lambda: [_slurm_exec('sbatch -c1 -o /dev/null --wrap "sleep 25"') for _ in range(9)],
         "expected": [],
     },
     # ==================== KUBERNETES SCENARIOS (tcc-a: kwok-node-1 = 32 CPUs) ====================
@@ -219,8 +289,18 @@ SCENARIOS = [
         "cluster": K8S_CLUSTER,
         "category": "negative",
         "window_s": 30,
-        "wait_s": 40,
+        "wait_s": 55,
         "setup": lambda: _kubectl_apply(_k8s_pod("well-sized", "16", "32Gi", "10", "16Gi")),
+        "expected": [],
+    },
+    {
+        "id": "k8s_boundary_full_no_pending",
+        "orchestrator": "kubernetes",
+        "cluster": K8S_CLUSTER,
+        "category": "boundary",
+        "window_s": 30,
+        "wait_s": 55,
+        "setup": lambda: _kubectl_apply(_k8s_pod("full-node", "32", "128Gi", "20", "64Gi", node="kwok-node-1")),
         "expected": [],
     },
     {
@@ -229,9 +309,16 @@ SCENARIOS = [
         "cluster": K8S_CLUSTER,
         "category": "positive",
         "window_s": 30,
-        "wait_s": 40,
+        "wait_s": 55,
         "setup": lambda: _kubectl_apply(_k8s_pod("over-prov", "26", "32Gi", "1", "2Gi")),
-        "expected": [{"cluster": K8S_CLUSTER, "classification": "over_provisioned"}],
+        "expected": [
+            {
+                "cluster": K8S_CLUSTER,
+                "scope": "node",
+                "resource": "kwok-node-1",
+                "classification": "over_provisioned",
+            }
+        ],
     },
     {
         "id": "k8s_positive_under_provisioned",
@@ -239,9 +326,16 @@ SCENARIOS = [
         "cluster": K8S_CLUSTER,
         "category": "positive",
         "window_s": 30,
-        "wait_s": 40,
+        "wait_s": 55,
         "setup": lambda: _kubectl_apply(_k8s_pod("under-prov", "16", "32Gi", "29", "16Gi")),
-        "expected": [{"cluster": K8S_CLUSTER, "classification": "under_provisioned"}],
+        "expected": [
+            {
+                "cluster": K8S_CLUSTER,
+                "scope": "node",
+                "resource": "kwok-node-1",
+                "classification": "under_provisioned",
+            }
+        ],
     },
     {
         "id": "k8s_positive_capacity_pressure",
@@ -249,14 +343,21 @@ SCENARIOS = [
         "cluster": K8S_CLUSTER,
         "category": "positive",
         "window_s": 30,
-        "wait_s": 45,
+        "wait_s": 55,
         "setup": lambda: _kubectl_apply(
             "---\n".join([
-                _k8s_pod("fill-node", "30", "32Gi", "24", "16Gi"),
+                _k8s_pod("fill-node", "30", "32Gi", "24", "16Gi", node="kwok-node-1"),
                 _k8s_pod("pending-pod", "4", "8Gi", "1", "1Gi"),
             ])
         ),
-        "expected": [{"cluster": K8S_CLUSTER, "classification": "capacity_pressure"}],
+        "expected": [
+            {
+                "cluster": K8S_CLUSTER,
+                "scope": "cluster",
+                "resource": K8S_CLUSTER,
+                "classification": "capacity_pressure",
+            }
+        ],
     },
     {
         "id": "k8s_positive_stranded_capacity",
@@ -264,7 +365,7 @@ SCENARIOS = [
         "cluster": K8S_CLUSTER,
         "category": "positive",
         "window_s": 30,
-        "wait_s": 45,
+        "wait_s": 55,
         "setup": lambda: (
             subprocess.run(
                 ["kubectl", "--context", K8S_CONTEXT, "delete", "node", "kwok-node-1", "--ignore-not-found"],
@@ -283,15 +384,61 @@ SCENARIOS = [
                 ])
             ),
         ),
-        "expected": [{"cluster": K8S_CLUSTER, "classification": "stranded_capacity"}],
+        "expected": [
+            {
+                "cluster": K8S_CLUSTER,
+                "scope": "cluster",
+                "resource": K8S_CLUSTER,
+                "classification": "stranded_capacity",
+            }
+        ],
+    },
+    # ==================== MULTI-CLUSTER SCENARIO (tcc-a + hpc-1) ====================
+    {
+        "id": "multi_concurrent_anomalies",
+        "orchestrator": "multi",
+        "clusters": [K8S_CLUSTER, SLURM_CLUSTER],
+        "category": "positive",
+        "window_s": 45,
+        "wait_s": 70,
+        "setup": lambda: (
+            _kubectl_apply(_k8s_pod("multi-over-prov", "26", "32Gi", "1", "2Gi", node="kwok-node-1")),
+            _slurm_exec("scontrol update nodename=compute-2 state=drain reason=maintenance"),
+        ),
+        "expected": [
+            {
+                "cluster": K8S_CLUSTER,
+                "scope": "node",
+                "resource": "kwok-node-1",
+                "classification": "over_provisioned",
+            },
+            {
+                "cluster": SLURM_CLUSTER,
+                "scope": "cluster",
+                "resource": SLURM_CLUSTER,
+                "classification": "capacity_unavailable",
+            },
+        ],
     },
 ]
 
 
+def _finding_key(finding: dict) -> tuple[str, str, str, str]:
+    return (
+        finding["cluster"],
+        finding["scope"],
+        finding["resource"],
+        finding["classification"],
+    )
+
+
 def score_predictions(predicted: list[dict], expected: list[dict]) -> tuple[int, int, int]:
-    pred_set = {(f["cluster"], f["classification"]) for f in predicted}
-    exp_set = {(f["cluster"], f["classification"]) for f in expected}
-    return len(pred_set & exp_set), len(pred_set - exp_set), len(exp_set - pred_set)
+    pred_counts = Counter(_finding_key(f) for f in predicted)
+    exp_counts = Counter(_finding_key(f) for f in expected)
+    tp = sum((pred_counts & exp_counts).values())
+    fp = sum((pred_counts - exp_counts).values())
+    fn = sum((exp_counts - pred_counts).values())
+    return tp, fp, fn
 
 
 def metrics_from_counts(tp: int, fp: int, fn: int) -> dict:
@@ -308,13 +455,31 @@ def metrics_from_counts(tp: int, fp: int, fn: int) -> dict:
     }
 
 
+def _scenario_clusters(scenario: dict) -> list[str]:
+    if "clusters" in scenario:
+        return list(scenario["clusters"])
+    return [scenario["cluster"]]
+
+
+def _agent_task(scenario: dict) -> str:
+    clusters = _scenario_clusters(scenario)
+    if len(clusters) == 1:
+        return f"Inspect cluster '{clusters[0]}' using window_s={scenario['window_s']} and submit the structured diagnosis."
+    joined = ", ".join(f"'{c}'" for c in clusters)
+    return f"Inspect all active clusters ({joined}) using window_s={scenario['window_s']} and submit the structured diagnosis."
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run controlled multi-orchestrator evaluation suite.")
     parser.add_argument("--arms", nargs="+", default=["deterministic", "agent"], choices=["deterministic", "agent"])
-    parser.add_argument("--orchestrator", choices=["all", "slurm", "kubernetes"], default="all")
+    parser.add_argument("--orchestrator", choices=["all", "slurm", "kubernetes", "multi"], default="all")
     parser.add_argument("--only", nargs="*", help="Optional subset of scenario IDs to run.")
+    parser.add_argument("--repeats", type=int, default=1, help="Number of full suite repetitions (default: 1).")
     parser.add_argument("--out", default="results/eval_runs.jsonl")
     args = parser.parse_args()
+
+    if args.repeats < 1:
+        parser.error("--repeats must be >= 1")
 
     scenarios = [
         s for s in SCENARIOS
@@ -322,73 +487,210 @@ def main() -> None:
         and (not args.only or s["id"] in args.only)
     ]
     llm = LLMClient(temperature=0.0) if "agent" in args.arms else None
+    run_id = new_run_id()
 
     totals = {
-        arm: {"tp": 0, "fp": 0, "fn": 0, "latencies": [], "prompt_tokens": 0, "completion_tokens": 0}
+        arm: {
+            "runs": 0,
+            "failures": 0,
+            "tp": 0,
+            "fp": 0,
+            "fn": 0,
+            "latencies": [],
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+        }
         for arm in args.arms
     }
 
     try:
-        for sc in scenarios:
-            print(f"\n=== Scenario: {sc['id']} [{sc['orchestrator']}/{sc['category']}] ===")
-            if sc["orchestrator"] == "slurm":
+        for repeat in range(1, args.repeats + 1):
+            for sc in scenarios:
+                repeat_tag = f" (repeat {repeat}/{args.repeats})" if args.repeats > 1 else ""
+                print(f"\n=== Scenario: {sc['id']} [{sc['orchestrator']}/{sc['category']}]{repeat_tag} ===")
                 reset_slurm()
-            else:
                 reset_k8s()
-            time.sleep(16)
-            sc["setup"]()
-            if sc["orchestrator"] == "slurm":
-                subprocess.run([*SLURM_COMPOSE, "bash", "-lc", "sinfo -N -h && squeue -h"], check=False)
-            print(f"Waiting {sc['wait_s']}s for window_s={sc['window_s']}s stabilization...")
-            time.sleep(sc["wait_s"])
+                time.sleep(16)
+                sc["setup"]()
+                setup_done_t = time.time()
+                if sc["orchestrator"] in ("slurm", "multi"):
+                    subprocess.run([*SLURM_COMPOSE, "bash", "-lc", "sinfo -N -h && squeue -h"], check=False)
+                print(f"Waiting {sc['wait_s']}s for window_s={sc['window_s']}s stabilization...")
+                time.sleep(sc["wait_s"])
 
-            if "deterministic" in args.arms:
-                t0 = time.perf_counter()
-                rep = run_deterministic(clusters=[sc["cluster"]], window_s=sc["window_s"])
-                lat = round(time.perf_counter() - t0, 3)
-                preds = [f.model_dump() for f in rep.findings]
-                tp, fp, fn = score_predictions(preds, sc["expected"])
-                totals["deterministic"]["tp"] += tp
-                totals["deterministic"]["fp"] += fp
-                totals["deterministic"]["fn"] += fn
-                totals["deterministic"]["latencies"].append(lat)
-                print(f"  [deterministic] preds={preds} | TP={tp} FP={fp} FN={fn} | {lat}s")
-                append_record(args.out, {"arm": "deterministic", "orchestrator": sc["orchestrator"], "scenario": sc["id"], "predictions": preds, "expected": sc["expected"], "tp": tp, "fp": fp, "fn": fn, "latency_s": lat})
+                eval_ts = time.time() - 5
+                observed_at_s = round(eval_ts - setup_done_t, 3)
+                prometheus.set_eval_time(eval_ts)
+                try:
+                    if "deterministic" in args.arms:
+                        totals["deterministic"]["runs"] += 1
+                        repro = reproducibility_metadata(model="deterministic", prompt=None, run_id=run_id)
+                        t0 = time.perf_counter()
+                        try:
+                            rep = run_deterministic(clusters=_scenario_clusters(sc), window_s=sc["window_s"])
+                            lat = round(time.perf_counter() - t0, 3)
+                            preds = [f.model_dump() for f in rep.findings]
+                            tp, fp, fn = score_predictions(preds, sc["expected"])
+                            totals["deterministic"]["tp"] += tp
+                            totals["deterministic"]["fp"] += fp
+                            totals["deterministic"]["fn"] += fn
+                            totals["deterministic"]["latencies"].append(lat)
+                            print(f"  [deterministic] preds={preds} | TP={tp} FP={fp} FN={fn} | {lat}s")
+                            append_record(args.out, {
+                                **repro,
+                                "repeat": repeat,
+                                "arm": "deterministic",
+                                "orchestrator": sc["orchestrator"],
+                                "scenario": sc["id"],
+                                "category": sc["category"],
+                                "window_s": sc["window_s"],
+                                "observed_at_s": observed_at_s,
+                                "eval_time": eval_ts,
+                                "retries": 0,
+                                "status": "ok",
+                                "predictions": preds,
+                                "expected": sc["expected"],
+                                "tp": tp,
+                                "fp": fp,
+                                "fn": fn,
+                                "latency_s": lat,
+                                "trace": [],
+                                "error": None,
+                            })
+                        except Exception as exc:
+                            lat = round(time.perf_counter() - t0, 3)
+                            totals["deterministic"]["failures"] += 1
+                            totals["deterministic"]["latencies"].append(lat)
+                            print(f"  [deterministic] FAILURE: {exc} | {lat}s")
+                            append_record(args.out, {
+                                **repro,
+                                "repeat": repeat,
+                                "arm": "deterministic",
+                                "orchestrator": sc["orchestrator"],
+                                "scenario": sc["id"],
+                                "category": sc["category"],
+                                "window_s": sc["window_s"],
+                                "observed_at_s": observed_at_s,
+                                "eval_time": eval_ts,
+                                "retries": 0,
+                                "status": "error",
+                                "predictions": None,
+                                "expected": sc["expected"],
+                                "tp": None,
+                                "fp": None,
+                                "fn": None,
+                                "latency_s": lat,
+                                "trace": [],
+                                "error": str(exc),
+                            })
 
-            if "agent" in args.arms and llm is not None:
-                task = (
-                    f"Inspect cluster '{sc['cluster']}' using window_s={sc['window_s']} and submit the structured diagnosis."
-                )
-                t0 = time.perf_counter()
-                out = run_agent(task, llm)
-                lat = round(time.perf_counter() - t0, 3)
-                preds = (out["diagnosis"] or {}).get("findings", [])
-                tp, fp, fn = score_predictions(preds, sc["expected"])
-                p_tok = sum(s.get("prompt_tokens") or 0 for s in out["stats"])
-                c_tok = sum(s.get("completion_tokens") or 0 for s in out["stats"])
-                totals["agent"]["tp"] += tp
-                totals["agent"]["fp"] += fp
-                totals["agent"]["fn"] += fn
-                totals["agent"]["latencies"].append(lat)
-                totals["agent"]["prompt_tokens"] += p_tok
-                totals["agent"]["completion_tokens"] += c_tok
-                print(f"  [agent] preds={preds} | TP={tp} FP={fp} FN={fn} | {lat}s | tokens={p_tok}+{c_tok}")
-                append_record(args.out, {"arm": "agent", "orchestrator": sc["orchestrator"], "scenario": sc["id"], "predictions": preds, "expected": sc["expected"], "tp": tp, "fp": fp, "fn": fn, "latency_s": lat, "prompt_tokens": p_tok, "completion_tokens": c_tok, "error": out["error"]})
+                    if "agent" in args.arms and llm is not None:
+                        totals["agent"]["runs"] += 1
+                        repro = reproducibility_metadata(model=llm.model, prompt=SYSTEM_PROMPT, run_id=run_id)
+                        task = _agent_task(sc)
+                        t0 = time.perf_counter()
+                        try:
+                            out = run_agent(task, llm)
+                        except Exception as exc:
+                            out = {
+                                "diagnosis": None,
+                                "report": None,
+                                "steps": 0,
+                                "trace": [],
+                                "stats": [],
+                                "error": str(exc),
+                            }
+                        lat = round(time.perf_counter() - t0, 3)
+                        p_tok = sum(s.get("prompt_tokens") or 0 for s in out["stats"])
+                        c_tok = sum(s.get("completion_tokens") or 0 for s in out["stats"])
+                        retries = sum(s.get("retries") or 0 for s in out["stats"])
+                        totals["agent"]["latencies"].append(lat)
+                        totals["agent"]["prompt_tokens"] += p_tok
+                        totals["agent"]["completion_tokens"] += c_tok
+
+                        failed = out["error"] is not None or out["diagnosis"] is None
+                        if failed:
+                            totals["agent"]["failures"] += 1
+                            print(f"  [agent] FAILURE: {out['error']} | {lat}s | tokens={p_tok}+{c_tok}")
+                            append_record(args.out, {
+                                **repro,
+                                "repeat": repeat,
+                                "arm": "agent",
+                                "orchestrator": sc["orchestrator"],
+                                "scenario": sc["id"],
+                                "category": sc["category"],
+                                "window_s": sc["window_s"],
+                                "observed_at_s": observed_at_s,
+                                "eval_time": eval_ts,
+                                "retries": retries,
+                                "status": "error",
+                                "predictions": None,
+                                "expected": sc["expected"],
+                                "tp": None,
+                                "fp": None,
+                                "fn": None,
+                                "latency_s": lat,
+                                "prompt_tokens": p_tok,
+                                "completion_tokens": c_tok,
+                                "trace": out["trace"],
+                                "error": out["error"],
+                            })
+                        else:
+                            preds = out["diagnosis"].get("findings", [])
+                            tp, fp, fn = score_predictions(preds, sc["expected"])
+                            totals["agent"]["tp"] += tp
+                            totals["agent"]["fp"] += fp
+                            totals["agent"]["fn"] += fn
+                            print(f"  [agent] preds={preds} | TP={tp} FP={fp} FN={fn} | {lat}s | tokens={p_tok}+{c_tok}")
+                            append_record(args.out, {
+                                **repro,
+                                "repeat": repeat,
+                                "arm": "agent",
+                                "orchestrator": sc["orchestrator"],
+                                "scenario": sc["id"],
+                                "category": sc["category"],
+                                "window_s": sc["window_s"],
+                                "observed_at_s": observed_at_s,
+                                "eval_time": eval_ts,
+                                "retries": retries,
+                                "status": "ok",
+                                "predictions": preds,
+                                "expected": sc["expected"],
+                                "tp": tp,
+                                "fp": fp,
+                                "fn": fn,
+                                "latency_s": lat,
+                                "prompt_tokens": p_tok,
+                                "completion_tokens": c_tok,
+                                "trace": out["trace"],
+                                "error": None,
+                            })
+                finally:
+                    prometheus.set_eval_time(None)
     finally:
+        prometheus.set_eval_time(None)
         reset_slurm()
+        reset_k8s()
 
     print("\n" + "=" * 70)
-    print(f"SUMMARY (orchestrator={args.orchestrator})")
+    print(f"SUMMARY (run_id={run_id}, orchestrator={args.orchestrator}, repeats={args.repeats})")
     print("=" * 70)
     for arm, st in totals.items():
-        m = metrics_from_counts(st["tp"], st["fp"], st["fn"])
+        runs = st["runs"]
+        failures = st["failures"]
+        valid = runs - failures
+        fail_rate = (failures / runs) if runs > 0 else 0.0
         avg_lat = round(sum(st["latencies"]) / len(st["latencies"]), 3) if st["latencies"] else 0.0
+        if valid > 0:
+            m = metrics_from_counts(st["tp"], st["fp"], st["fn"])
+            score_str = f"P={m['precision']:.2f} R={m['recall']:.2f} F1={m['f1']:.2f} (TP={m['tp']} FP={m['fp']} FN={m['fn']})"
+        else:
+            score_str = "P=N/A R=N/A F1=N/A (no valid runs)"
         print(
-            f"{arm:<15} P={m['precision']:.2f} R={m['recall']:.2f} F1={m['f1']:.2f} "
-            f"(TP={m['tp']} FP={m['fp']} FN={m['fn']}) | avg_lat={avg_lat}s | "
-            f"tokens={st['prompt_tokens']}/{st['completion_tokens']}"
+            f"{arm:<15} {score_str} | valid={valid}/{runs} fail_rate={fail_rate:.1%} | "
+            f"avg_lat={avg_lat}s | tokens={st['prompt_tokens']}/{st['completion_tokens']}"
         )
 
 
 if __name__ == "__main__":
-    main()  
+    main()
