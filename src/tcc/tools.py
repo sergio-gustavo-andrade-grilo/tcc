@@ -4,8 +4,6 @@ Diagnostic tools return facts; submit_diagnosis validates and records the final 
 """
 import json
 
-from pydantic import ValidationError
-
 from tcc.adapters import SORT_KEYS, discover_clusters, get_adapter
 from tcc.prometheus import PrometheusError
 from tcc.schema import DiagnosisReport, NodeState

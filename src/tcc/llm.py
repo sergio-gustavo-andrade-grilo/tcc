@@ -74,11 +74,18 @@ class LLMClient:
 
                 latency = time.perf_counter() - start
                 usage = data.get("usage") or {}
+                details = usage.get("completion_tokens_details")
+                reasoning_tokens = (
+                    details.get("reasoning_tokens")
+                    if isinstance(details, dict) and details.get("reasoning_tokens") is not None
+                    else usage.get("reasoning_tokens")
+                )
                 stats = {
                     "model": data.get("model"),
                     "latency_s": round(latency, 2),
                     "prompt_tokens": usage.get("prompt_tokens"),
                     "completion_tokens": usage.get("completion_tokens"),
+                    "reasoning_tokens": reasoning_tokens,
                     "retries": attempt,
                 }
                 return message, stats

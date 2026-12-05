@@ -102,3 +102,28 @@ def test_llm_raises_after_max_attempts_on_persistent_500(monkeypatch):
     with pytest.raises(LLMError, match="HTTP 502"):
         client.chat([{"role": "user", "content": "hi"}])
     assert sleeps == [1.0, 2.0]
+
+
+def test_llm_extracts_reasoning_tokens_when_present():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "model": "google/gemini-2.5-pro",
+                "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                "usage": {
+                    "prompt_tokens": 20,
+                    "completion_tokens": 15,
+                    "completion_tokens_details": {"reasoning_tokens": 9},
+                },
+            },
+        )
+
+    client = LLMClient(
+        api_key="k",
+        model="gemini",
+        http=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    _, stats = client.chat([{"role": "user", "content": "hi"}])
+    assert stats["model"] == "google/gemini-2.5-pro"
+    assert stats["reasoning_tokens"] == 9

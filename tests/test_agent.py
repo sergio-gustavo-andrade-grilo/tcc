@@ -108,6 +108,8 @@ def test_system_prompt_formats_thresholds_and_cluster_scope():
     assert "max_node_free_cpu_cores" in SYSTEM_PROMPT
     assert "max_node_free_mem_bytes" in SYSTEM_PROMPT
     assert "`stranded_capacity` is in `supported_diagnoses`" in SYSTEM_PROMPT
+    assert "Pre-Submission Verification" in SYSTEM_PROMPT
+    assert "explicitly check every condition and numeric threshold" in SYSTEM_PROMPT
     custom = build_system_prompt(Thresholds(over_provisioned_alloc_min=0.80, capacity_pressure_alloc_min=0.90))
     assert "0.80" in custom
     assert "0.90" in custom
@@ -238,6 +240,61 @@ def test_agent_fails_after_second_invalid_submit_diagnosis(monkeypatch):
     _assert_contract(outcome)
     assert outcome["diagnosis"] is None
     assert outcome["error"].startswith("submit_diagnosis validation failed after retry:")
+
+
+def test_agent_validation_feedback_strips_pydantic_doc_urls(monkeypatch):
+    _install_mock_prometheus(monkeypatch)
+    seen_messages = []
+
+    class CapturingLLM:
+        def __init__(self):
+            self.replies = [
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        _tool_call(
+                            "1",
+                            "submit_diagnosis",
+                            {
+                                "findings": [
+                                    {
+                                        "scope": "cluster",
+                                        "resource": "hpc-1",
+                                        "classification": "capacity_pressure",
+                                        "evidence": {"pending_min": 1},
+                                    }
+                                ],
+                                "summary": "Missing cluster field.",
+                            },
+                        )
+                    ],
+                },
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        _tool_call(
+                            "2",
+                            "submit_diagnosis",
+                            {"findings": [], "summary": "Cluster hpc-1 is healthy."},
+                        )
+                    ],
+                },
+            ]
+
+        def chat(self, messages, tools=None):
+            seen_messages.append(list(messages))
+            return self.replies.pop(0), {"model": "fake-llm", "retries": 0}
+
+    outcome = run_agent("Inspect hpc-1.", CapturingLLM())
+    assert outcome["error"] is None
+    err_result = outcome["trace"][0]["result"]
+    assert "Field required" in err_result
+    assert "errors.pydantic.dev" not in err_result
+    assert "For further information visit" not in err_result
+    tool_feedback = seen_messages[1][-1]["content"]
+    assert "errors.pydantic.dev" not in tool_feedback
 
 
 def test_agent_retries_when_no_tool_calls_then_fails_cleanly():

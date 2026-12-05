@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -66,8 +66,12 @@ class Finding(BaseModel):
     scope: Literal["cluster", "node"] = Field(..., description="Whether the finding applies to the whole cluster or a specific node.")
     resource: str = Field(..., description="Target resource name (cluster id when scope='cluster', or node id when scope='node').")
     classification: DiagnosisClassification
-    evidence: dict[str, float | int | str | None] = Field(
-        ..., description="Exact metric values supporting the classification."
+    evidence: dict[str, Any] = Field(
+        ...,
+        description=(
+            "Exact metric values supporting the classification, allowing scalar numbers, strings, "
+            "nulls, or nested objects/lists copied directly from tool outputs (e.g. window_sustained, nodes_by_state)."
+        ),
     )
 
 
