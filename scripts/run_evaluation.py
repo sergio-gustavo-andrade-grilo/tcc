@@ -25,6 +25,7 @@ SLURM_COMPOSE = [
 K8S_CONTEXT = "kwok-tcc-a"
 K8S_CLUSTER = "tcc-a"
 SLURM_CLUSTER = "hpc-1"
+AGENT_MAX_STEPS = 8
 
 
 def _slurm_exec(cmd: str) -> None:
@@ -469,6 +470,21 @@ def _agent_task(scenario: dict) -> str:
     return f"Inspect all active clusters ({joined}) using window_s={scenario['window_s']} and submit the structured diagnosis."
 
 
+def _agent_eval_metadata(llm: LLMClient, stats: list[dict], max_steps: int) -> dict:
+    """Collect per-run LLM execution and API response metadata for reproducibility."""
+    api_models = [s.get("model") for s in stats if s.get("model")]
+    reasoning_vals = [s["reasoning_tokens"] for s in stats if s.get("reasoning_tokens") is not None]
+    meta = {
+        "temperature": llm.temperature,
+        "max_steps": max_steps,
+        "base_url": llm.base_url,
+        "api_model": api_models[-1] if api_models else None,
+    }
+    if reasoning_vals:
+        meta["reasoning_tokens"] = sum(reasoning_vals)
+    return meta
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run controlled multi-orchestrator evaluation suite.")
     parser.add_argument("--arms", nargs="+", default=["deterministic", "agent"], choices=["deterministic", "agent"])
@@ -554,6 +570,7 @@ def main() -> None:
                                 "fp": fp,
                                 "fn": fn,
                                 "latency_s": lat,
+                                "summary": rep.summary,
                                 "trace": [],
                                 "error": None,
                             })
@@ -580,6 +597,7 @@ def main() -> None:
                                 "fp": None,
                                 "fn": None,
                                 "latency_s": lat,
+                                "summary": None,
                                 "trace": [],
                                 "error": str(exc),
                             })
@@ -590,7 +608,7 @@ def main() -> None:
                         task = _agent_task(sc)
                         t0 = time.perf_counter()
                         try:
-                            out = run_agent(task, llm)
+                            out = run_agent(task, llm, max_steps=AGENT_MAX_STEPS)
                         except Exception as exc:
                             out = {
                                 "diagnosis": None,
@@ -604,35 +622,42 @@ def main() -> None:
                         p_tok = sum(s.get("prompt_tokens") or 0 for s in out["stats"])
                         c_tok = sum(s.get("completion_tokens") or 0 for s in out["stats"])
                         retries = sum(s.get("retries") or 0 for s in out["stats"])
+                        agent_meta = _agent_eval_metadata(llm, out["stats"], AGENT_MAX_STEPS)
                         totals["agent"]["latencies"].append(lat)
                         totals["agent"]["prompt_tokens"] += p_tok
                         totals["agent"]["completion_tokens"] += c_tok
 
                         failed = out["error"] is not None or out["diagnosis"] is None
+                        summary = out["diagnosis"].get("summary") if not failed else out.get("report")
+                        base_record = {
+                            **repro,
+                            **agent_meta,
+                            "repeat": repeat,
+                            "arm": "agent",
+                            "orchestrator": sc["orchestrator"],
+                            "scenario": sc["id"],
+                            "category": sc["category"],
+                            "window_s": sc["window_s"],
+                            "observed_at_s": observed_at_s,
+                            "eval_time": eval_ts,
+                            "retries": retries,
+                            "expected": sc["expected"],
+                            "latency_s": lat,
+                            "prompt_tokens": p_tok,
+                            "completion_tokens": c_tok,
+                            "summary": summary,
+                            "trace": out["trace"],
+                        }
                         if failed:
                             totals["agent"]["failures"] += 1
                             print(f"  [agent] FAILURE: {out['error']} | {lat}s | tokens={p_tok}+{c_tok}")
                             append_record(args.out, {
-                                **repro,
-                                "repeat": repeat,
-                                "arm": "agent",
-                                "orchestrator": sc["orchestrator"],
-                                "scenario": sc["id"],
-                                "category": sc["category"],
-                                "window_s": sc["window_s"],
-                                "observed_at_s": observed_at_s,
-                                "eval_time": eval_ts,
-                                "retries": retries,
+                                **base_record,
                                 "status": "error",
                                 "predictions": None,
-                                "expected": sc["expected"],
                                 "tp": None,
                                 "fp": None,
                                 "fn": None,
-                                "latency_s": lat,
-                                "prompt_tokens": p_tok,
-                                "completion_tokens": c_tok,
-                                "trace": out["trace"],
                                 "error": out["error"],
                             })
                         else:
@@ -643,26 +668,12 @@ def main() -> None:
                             totals["agent"]["fn"] += fn
                             print(f"  [agent] preds={preds} | TP={tp} FP={fp} FN={fn} | {lat}s | tokens={p_tok}+{c_tok}")
                             append_record(args.out, {
-                                **repro,
-                                "repeat": repeat,
-                                "arm": "agent",
-                                "orchestrator": sc["orchestrator"],
-                                "scenario": sc["id"],
-                                "category": sc["category"],
-                                "window_s": sc["window_s"],
-                                "observed_at_s": observed_at_s,
-                                "eval_time": eval_ts,
-                                "retries": retries,
+                                **base_record,
                                 "status": "ok",
                                 "predictions": preds,
-                                "expected": sc["expected"],
                                 "tp": tp,
                                 "fp": fp,
                                 "fn": fn,
-                                "latency_s": lat,
-                                "prompt_tokens": p_tok,
-                                "completion_tokens": c_tok,
-                                "trace": out["trace"],
                                 "error": None,
                             })
                 finally:

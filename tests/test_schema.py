@@ -30,6 +30,35 @@ def test_finding_rejects_unknown_classification():
         )
 
 
+def test_finding_accepts_nested_evidence_objects():
+    finding = Finding(
+        cluster="hpc-1",
+        scope="cluster",
+        resource="hpc-1",
+        classification="capacity_unavailable",
+        evidence={
+            "window_sustained": {"unavailable_or_draining_nodes_min": 1, "pending_min": 2},
+            "nodes_by_state": {"ready": 1, "unavailable": 0, "draining": 1, "unknown": 0},
+            "affected_nodes": ["compute-2"],
+            "note": None,
+        },
+    )
+    assert finding.evidence["window_sustained"]["unavailable_or_draining_nodes_min"] == 1
+    assert finding.evidence["nodes_by_state"]["draining"] == 1
+
+
+def test_finding_rejects_missing_cluster():
+    with pytest.raises(ValidationError):
+        Finding.model_validate(
+            {
+                "scope": "cluster",
+                "resource": "hpc-1",
+                "classification": "capacity_pressure",
+                "evidence": {"pending_min": 1},
+            }
+        )
+
+
 def test_validate_diagnosis_rejects_unsupported_orchestrator_classification():
     supported = {
         "tcc-a": ORCHESTRATOR_DIAGNOSES["kubernetes"],

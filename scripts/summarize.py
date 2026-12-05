@@ -1,164 +1,249 @@
-"""Summarize JSONL evaluation results by arm, scenario category, and scenario."""
+#!/usr/bin/env python3
 import argparse
 import json
 import math
+import re
 import statistics
-from collections import defaultdict
 from pathlib import Path
+from typing import Any
+
+_NUMBER_RE = re.compile(r"(?<![A-Za-z0-9_.-])(-?\d+(?:\.\d+)?)(?![A-Za-z0-9_-]|\.\d)(%?)")
 
 
-def load_records(path: str | Path, run_id: str | None = None) -> list[dict]:
-    p = Path(path)
-    if not p.exists():
-        return []
-    records: list[dict] = []
-    with p.open("r", encoding="utf-8") as file:
-        for line in file:
-            line = line.strip()
-            if not line:
-                continue
-            rec = json.loads(line)
-            if run_id is not None and rec.get("run_id") != run_id:
-                continue
-            records.append(rec)
-    return records
+def wilson_ci(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
+    if n == 0:
+        return (0.0, 0.0)
+    p = k / n
+    denom = 1.0 + (z * z) / n
+    center = (p + (z * z) / (2.0 * n)) / denom
+    half = (z / denom) * math.sqrt((p * (1.0 - p) + (z * z) / (4.0 * n)) / n)
+    return (max(0.0, center - half), min(1.0, center + half))
 
 
-def _is_failed(rec: dict) -> bool:
-    if rec.get("status") == "error":
-        return True
-    if rec.get("status") == "ok":
-        return False
-    return rec.get("error") is not None or rec.get("predictions") is None
+def micro_prf(tp: int, fp: int, fn: int, has_positives: bool) -> tuple[str, str, str]:
+    if not has_positives and tp == 0 and fn == 0:
+        return ("N/A", "N/A", "N/A")
+    p = tp / (tp + fp) if (tp + fp) > 0 else 1.0
+    r = tp / (tp + fn) if (tp + fn) > 0 else 1.0
+    f1 = (2 * p * r / (p + r)) if (p + r) > 0 else 0.0
+    return (f"{p:.3f}", f"{r:.3f}", f"{f1:.3f}")
 
 
-def _mean_std_ci(values: list[float]) -> tuple[float | None, float | None, float | None]:
-    if not values:
-        return None, None, None
-    mean = statistics.mean(values)
-    if len(values) < 2:
-        return mean, 0.0, 0.0
-    std = statistics.stdev(values)
-    ci95 = 1.96 * std / math.sqrt(len(values))
-    return mean, std, ci95
+def mean_std(vals: list[float]) -> str:
+    if not vals:
+        return "N/A"
+    m = statistics.mean(vals)
+    s = statistics.stdev(vals) if len(vals) > 1 else 0.0
+    return f"{m:.2f} ± {s:.2f}"
 
 
-def compute_group_stats(records: list[dict]) -> dict:
-    runs = len(records)
-    valid_recs = [r for r in records if not _is_failed(r)]
-    failures = runs - len(valid_recs)
-    valid = len(valid_recs)
+def extract_numbers_recursive(value: Any) -> list[tuple[float, bool]]:
+    """Recursively extract (number, is_percent) pairs from nested dicts, lists, scalars, and strings."""
+    found: list[tuple[float, bool]] = []
+    if isinstance(value, bool) or value is None:
+        return found
+    if isinstance(value, (int, float)):
+        num = float(value)
+        if math.isfinite(num):
+            found.append((num, False))
+        return found
+    if isinstance(value, str):
+        for match in _NUMBER_RE.finditer(value):
+            found.append((float(match.group(1)), bool(match.group(2))))
+        return found
+    if isinstance(value, dict):
+        for item in value.values():
+            found.extend(extract_numbers_recursive(item))
+        return found
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            found.extend(extract_numbers_recursive(item))
+    return found
 
-    tp = sum(int(r.get("tp") or 0) for r in valid_recs)
-    fp = sum(int(r.get("fp") or 0) for r in valid_recs)
-    fn = sum(int(r.get("fn") or 0) for r in valid_recs)
 
-    exact_matches = sum(1 for r in valid_recs if (r.get("fp") or 0) == 0 and (r.get("fn") or 0) == 0)
-    fp_runs = sum(1 for r in valid_recs if (r.get("fp") or 0) > 0)
+def _extract_tool_numbers(trace: list[dict]) -> list[float]:
+    """Collect all numeric values returned by diagnostic tools (excluding submit_diagnosis)."""
+    nums: list[float] = []
+    for step in trace:
+        if step.get("tool") == "submit_diagnosis":
+            continue
+        raw_result = step.get("result")
+        payload: Any = raw_result
+        if isinstance(raw_result, str):
+            try:
+                payload = json.loads(raw_result)
+            except ValueError:
+                payload = raw_result
+        nums.extend(val for val, _ in extract_numbers_recursive(payload))
+    return nums
 
-    precision = (tp / (tp + fp)) if (tp + fp) > 0 else (1.0 if valid > 0 else None)
-    recall = (tp / (tp + fn)) if (tp + fn) > 0 else (1.0 if valid > 0 else None)
-    f1 = (
-        (2 * precision * recall / (precision + recall))
-        if (precision is not None and recall is not None and (precision + recall) > 0)
-        else (0.0 if valid > 0 else None)
-    )
 
-    latencies = [float(r["latency_s"]) for r in records if r.get("latency_s") is not None]
-    tokens = [
-        float((r.get("prompt_tokens") or 0) + (r.get("completion_tokens") or 0))
-        for r in records
-        if r.get("prompt_tokens") is not None or r.get("completion_tokens") is not None
-    ]
+def _is_number_grounded(val: float, is_percent: bool, tool_nums: list[float]) -> bool:
+    for ref in tool_nums:
+        if math.isclose(val, ref, rel_tol=1e-4, abs_tol=1e-6):
+            return True
+        if is_percent and math.isclose(val / 100.0, ref, rel_tol=1e-4, abs_tol=1e-6):
+            return True
+    return False
 
-    lat_mean, lat_std, lat_ci = _mean_std_ci(latencies)
-    tok_mean, tok_std, tok_ci = _mean_std_ci(tokens)
 
+def check_numeric_grounding(record: dict) -> dict[str, Any]:
+    """Verify recursively whether numbers in summary and evidence appear in trace tool outputs."""
+    trace = record.get("trace") or []
+    tool_steps = [s for s in trace if s.get("tool") != "submit_diagnosis"]
+    if not tool_steps:
+        return {"grounded": 0, "total": 0, "rate": None, "ungrounded": []}
+
+    tool_nums = _extract_tool_numbers(trace)
+
+    summary = record.get("summary")
+    findings = record.get("predictions")
+    if summary is None or findings is None:
+        accepted = [
+            s for s in trace
+            if s.get("tool") == "submit_diagnosis" and s.get("result") == "accepted" and isinstance(s.get("arguments"), dict)
+        ]
+        if accepted:
+            args = accepted[-1]["arguments"]
+            if summary is None:
+                summary = args.get("summary")
+            if findings is None:
+                findings = args.get("findings")
+
+    reported: list[tuple[float, bool]] = []
+    if summary:
+        reported.extend(extract_numbers_recursive(summary))
+    for finding in findings or []:
+        if isinstance(finding, dict) and "evidence" in finding:
+            reported.extend(extract_numbers_recursive(finding["evidence"]))
+
+    grounded = 0
+    ungrounded: list[float] = []
+    for val, is_pct in reported:
+        if _is_number_grounded(val, is_pct, tool_nums):
+            grounded += 1
+        else:
+            ungrounded.append(val)
+
+    total = len(reported)
     return {
-        "runs": runs,
-        "valid": valid,
-        "failures": failures,
-        "fail_rate": (failures / runs) if runs > 0 else 0.0,
-        "exact_acc": (exact_matches / valid) if valid > 0 else None,
-        "precision": precision,
-        "recall": recall,
-        "f1": f1,
-        "fp_rate": (fp_runs / valid) if valid > 0 else None,
-        "tp": tp,
-        "fp": fp,
-        "fn": fn,
-        "latency_mean": lat_mean,
-        "latency_std": lat_std,
-        "latency_ci95": lat_ci,
-        "tokens_mean": tok_mean,
-        "tokens_std": tok_std,
-        "tokens_ci95": tok_ci,
+        "grounded": grounded,
+        "total": total,
+        "rate": (grounded / total) if total > 0 else None,
+        "ungrounded": ungrounded,
     }
 
 
-def _fmt_pct(val: float | None) -> str:
-    return f"{val * 100:5.1f}%" if val is not None else "   N/A"
+def summarize_group(rows: list[dict]) -> dict:
+    n = len(rows)
+    valid = [r for r in rows if r.get("status") == "ok"]
+    n_valid = len(valid)
+    exact = sum(1 for r in valid if r.get("fp", 0) == 0 and r.get("fn", 0) == 0)
+    first_try = sum(
+        1
+        for r in valid
+        if sum(1 for s in r.get("trace", []) if s.get("tool") == "submit_diagnosis") <= 1
+    )
 
+    tp = sum(r.get("tp", 0) for r in valid)
+    fp = sum(r.get("fp", 0) for r in valid)
+    fn = sum(r.get("fn", 0) for r in valid)
+    has_pos = any(len(r.get("expected", [])) > 0 for r in valid)
+    p_str, r_str, f1_str = micro_prf(tp, fp, fn, has_pos)
 
-def _fmt_stat(mean: float | None, std: float | None, ci: float | None, dec: int = 2) -> str:
-    if mean is None:
-        return "N/A"
-    return f"{mean:.{dec}f} ± {std:.{dec}f} (CI95 ±{ci:.{dec}f})"
+    lo, hi = wilson_ci(exact, n_valid)
+    lats = [float(r["latency_s"]) for r in valid if "latency_s" in r]
+    toks = [
+        int(r.get("prompt_tokens", 0)) + int(r.get("completion_tokens", 0))
+        for r in valid
+        if "prompt_tokens" in r
+    ]
 
+    g_grounded = 0
+    g_total = 0
+    for r in valid:
+        g = check_numeric_grounding(r)
+        g_grounded += g["grounded"]
+        g_total += g["total"]
+    grounding_rate = (g_grounded / g_total) if g_total > 0 else None
 
-def format_summary(records: list[dict]) -> str:
-    if not records:
-        return "No evaluation records found."
-
-    lines: list[str] = []
-
-    def append_table(title: str, grouped: dict[tuple[str, ...], list[dict]], key_headers: list[str]) -> None:
-        lines.append(f"\n=== {title} ===")
-        header = (
-            " | ".join(f"{h:<18}" for h in key_headers)
-            + " |  runs | valid | exact_acc |   prec |    rec |     f1 | fp_rate | fail_rate | latency_s                    | tokens"
-        )
-        lines.append(header)
-        lines.append("-" * len(header))
-        for key in sorted(grouped):
-            st = compute_group_stats(grouped[key])
-            key_str = " | ".join(f"{k:<18}" for k in key)
-            prec = f"{st['precision']:6.3f}" if st["precision"] is not None else "   N/A"
-            rec = f"{st['recall']:6.3f}" if st["recall"] is not None else "   N/A"
-            f1 = f"{st['f1']:6.3f}" if st["f1"] is not None else "   N/A"
-            lat_s = _fmt_stat(st["latency_mean"], st["latency_std"], st["latency_ci95"], dec=3)
-            tok_s = _fmt_stat(st["tokens_mean"], st["tokens_std"], st["tokens_ci95"], dec=1)
-            lines.append(
-                f"{key_str} | {st['runs']:>5} | {st['valid']:>5} | {_fmt_pct(st['exact_acc']):>9} | "
-                f"{prec} | {rec} | {f1} | {_fmt_pct(st['fp_rate']):>7} | {_fmt_pct(st['fail_rate']):>9} | "
-                f"{lat_s:<28} | {tok_s}"
-            )
-
-    by_arm: dict[tuple[str, ...], list[dict]] = defaultdict(list)
-    by_cat: dict[tuple[str, ...], list[dict]] = defaultdict(list)
-    by_sc: dict[tuple[str, ...], list[dict]] = defaultdict(list)
-    for r in records:
-        arm = str(r.get("arm", "unknown"))
-        cat = str(r.get("category", "unknown"))
-        sc = str(r.get("scenario", "unknown"))
-        by_arm[(arm,)].append(r)
-        by_cat[(arm, cat)].append(r)
-        by_sc[(sc, arm)].append(r)
-
-    append_table("Summary by Arm", by_arm, ["arm"])
-    append_table("Summary by Arm and Category", by_cat, ["arm", "category"])
-    append_table("Summary by Scenario and Arm", by_sc, ["scenario", "arm"])
-    return "\n".join(lines).lstrip("\n")
+    return {
+        "n": n,
+        "valid": n_valid,
+        "first_try": first_try,
+        "exact": exact,
+        "wilson": f"[{lo*100:.1f}%, {hi*100:.1f}%]",
+        "tp": tp,
+        "fp": fp,
+        "fn": fn,
+        "p": p_str,
+        "r": r_str,
+        "f1": f1_str,
+        "lat": mean_std(lats),
+        "tokens": mean_std(toks) if any(toks) else "0",
+        "grounded_nums": g_grounded,
+        "reported_nums": g_total,
+        "grounding_rate": grounding_rate,
+        "grounding": f"{grounding_rate * 100:.1f}%" if grounding_rate is not None else "N/A",
+    }
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Summarize TCC evaluation JSONL results.")
-    parser.add_argument("--input", default="results/eval_runs.jsonl", help="Path to JSONL evaluation log.")
-    parser.add_argument("--run-id", default=None, help="Optional run_id filter.")
+    parser = argparse.ArgumentParser(description="Summarize TCC evaluation runs.")
+    parser.add_argument("--input", default="results/eval_runs.jsonl", help="Path to JSONL file")
     args = parser.parse_args()
 
-    records = load_records(args.input, run_id=args.run_id)
-    print(format_summary(records))
+    rows = [json.loads(line) for line in Path(args.input).read_text().splitlines() if line.strip()]
+    arms = sorted({r["arm"] for r in rows})
+
+    print("=" * 106)
+    print("1. SUMMARY BY ARM (MICRO-AVERAGED)")
+    print("=" * 106)
+    header = f"{'Arm':<14} {'Valid':<8} {'1stTry':<8} {'Exact':<10} {'Wilson95':<17} {'TP/FP/FN':<11} {'P':<6} {'R':<6} {'F1':<6} {'Ground':<8} {'Lat(s)':<14} {'Tokens'}"
+    print(header)
+    print("-" * 106)
+    for arm in arms:
+        s = summarize_group([r for r in rows if r["arm"] == arm])
+        print(
+            f"{arm:<14} {s['valid']}/{s['n']:<5} {s['first_try']}/{s['valid']:<5} "
+            f"{s['exact']}/{s['valid']:<7} {s['wilson']:<17} "
+            f"{s['tp']}/{s['fp']}/{s['fn']:<7} {s['p']:<6} {s['r']:<6} {s['f1']:<6} {s['grounding']:<8} "
+            f"{s['lat']:<14} {s['tokens']}"
+        )
+
+    print("\n" + "=" * 96)
+    print("2. SUMMARY BY ARM AND CATEGORY (FP COUNT ON NEGATIVE/BOUNDARY/TRANSIENT)")
+    print("=" * 96)
+    cats = sorted({r.get("category", "unknown") for r in rows})
+    print(f"{'Arm':<14} {'Category':<12} {'Exact':<10} {'TP/FP/FN':<11} {'P':<6} {'R':<6} {'F1':<6} {'Lat(s)'}")
+    print("-" * 96)
+    for arm in arms:
+        for cat in cats:
+            sub = [r for r in rows if r["arm"] == arm and r.get("category") == cat]
+            if not sub:
+                continue
+            s = summarize_group(sub)
+            print(
+                f"{arm:<14} {cat:<12} {s['exact']}/{s['valid']:<7} "
+                f"{s['tp']}/{s['fp']}/{s['fn']:<7} {s['p']:<6} {s['r']:<6} {s['f1']:<6} {s['lat']}"
+            )
+
+    print("\n" + "=" * 96)
+    print("3. SUMMARY BY SCENARIO AND ARM (k/n EXACT MATCH)")
+    print("=" * 96)
+    scenarios = list(dict.fromkeys(r["scenario"] for r in rows))
+    print(f"{'Scenario':<38} {'Arm':<14} {'Exact':<8} {'TP/FP/FN':<11} {'P':<6} {'R':<6} {'F1':<6} {'Lat(s)'}")
+    print("-" * 96)
+    for sc in scenarios:
+        for arm in arms:
+            sub = [r for r in rows if r["scenario"] == sc and r["arm"] == arm]
+            if not sub:
+                continue
+            s = summarize_group(sub)
+            print(
+                f"{sc:<38} {arm:<14} {s['exact']}/{s['valid']:<5} "
+                f"{s['tp']}/{s['fp']}/{s['fn']:<7} {s['p']:<6} {s['r']:<6} {s['f1']:<6} {s['lat']}"
+            )
 
 
 if __name__ == "__main__":
