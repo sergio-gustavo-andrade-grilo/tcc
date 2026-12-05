@@ -157,12 +157,27 @@ class KubernetesAdapter(ClusterAdapter):
         if ready_node_idle:
             cpu_idle: float | None = round(sum(ready_node_idle), 4)
             max_node_idle: float | None = max(ready_node_idle)
+            max_node_free_cpu_cores: float | None = max(0.0, max_node_idle)
         elif nodes:
             cpu_idle = 0.0
             max_node_idle = 0.0
+            max_node_free_cpu_cores = 0.0
         else:
             cpu_idle = None
             max_node_idle = None
+            max_node_free_cpu_cores = None
+
+        ready_node_free_mem = [
+            max(0.0, round(n["mem_capacity"] * (1.0 - (n["mem_allocated_ratio"] or 0.0)), 4))
+            for n in nodes
+            if n["state"] == NodeState.READY.value and n["mem_capacity"] is not None
+        ]
+        if ready_node_free_mem:
+            max_node_free_mem_bytes: float | None = max(ready_node_free_mem)
+        elif mem_cap is not None:
+            max_node_free_mem_bytes = 0.0
+        else:
+            max_node_free_mem_bytes = None
 
         ready_allocs = [
             n["cpu_allocated_ratio"]
@@ -195,6 +210,7 @@ class KubernetesAdapter(ClusterAdapter):
                 "allocated_ratio": cpu_alloc_ratio,
                 "utilization_vs_allocation_ratio": _ratio(cpu_util, cpu_alloc_ratio),
                 "max_node_idle": max_node_idle,
+                "max_node_free_cpu_cores": max_node_free_cpu_cores,
                 "min_node_cpu_allocated": min_node_cpu_allocated,
                 "max_node_cpu_allocated": max_node_cpu_allocated,
             },
@@ -203,6 +219,7 @@ class KubernetesAdapter(ClusterAdapter):
                 "used": mem_use,
                 "utilization": _ratio(mem_use, mem_cap),
                 "allocated_ratio": _ratio(mem_req, mem_cap),
+                "max_node_free_mem_bytes": max_node_free_mem_bytes,
             },
             "workloads_by_state": phases,
             "unschedulable_pods": unschedulable_pods,

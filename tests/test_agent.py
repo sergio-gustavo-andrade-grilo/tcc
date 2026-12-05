@@ -105,6 +105,9 @@ def test_system_prompt_formats_thresholds_and_cluster_scope():
     assert "probable root cause" in SYSTEM_PROMPT
     assert "without listing internal classification names" in SYSTEM_PROMPT
     assert "never report missing effective-usage series in Slurm as a problem" in SYSTEM_PROMPT
+    assert "max_node_free_cpu_cores" in SYSTEM_PROMPT
+    assert "max_node_free_mem_bytes" in SYSTEM_PROMPT
+    assert "`stranded_capacity` is in `supported_diagnoses`" in SYSTEM_PROMPT
     custom = build_system_prompt(Thresholds(over_provisioned_alloc_min=0.80, capacity_pressure_alloc_min=0.90))
     assert "0.80" in custom
     assert "0.90" in custom

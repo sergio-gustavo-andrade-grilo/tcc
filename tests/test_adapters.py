@@ -99,8 +99,10 @@ def test_kubernetes_adapter_normalizes_nodes_and_overview(monkeypatch):
     assert data["cpu"]["allocated_ratio"] == 0.25
     assert data["cpu"]["utilization_vs_allocation_ratio"] == round(round(2 / 48, 4) / 0.25, 4)
     assert data["cpu"]["max_node_idle"] == 4.0
+    assert data["cpu"]["max_node_free_cpu_cores"] == 4.0
     assert data["cpu"]["min_node_cpu_allocated"] == 0.75
     assert data["cpu"]["max_node_cpu_allocated"] == 0.75
+    assert data["memory"]["max_node_free_mem_bytes"] == 500.0
     assert "max_node_free" not in data["cpu"]
     assert data["workloads_by_state"]["running"] == 3
     assert data["workloads_by_state"]["pending"] == 1
@@ -156,6 +158,8 @@ def test_kubernetes_missing_usage_on_node_with_requests_returns_none_and_flags_u
     ov = adapter.overview(window_s=30)
     assert ov["data"]["cpu"]["min_node_cpu_allocated"] == 0.3125
     assert ov["data"]["cpu"]["max_node_cpu_allocated"] == 0.8125
+    assert ov["data"]["cpu"]["max_node_free_cpu_cores"] == 22.0
+    assert ov["data"]["memory"]["max_node_free_mem_bytes"] == 900.0
     assert ov["data"]["cpu"]["utilization_vs_allocation_ratio"] == round(0.125 / 0.5625, 4)
     assert ov["data"]["unschedulable_pods"] == 0
 
@@ -176,6 +180,8 @@ def test_kubernetes_utilization_vs_allocation_none_when_unallocated(monkeypatch)
     assert ov["data"]["cpu"]["utilization_vs_allocation_ratio"] is None
     assert ov["data"]["cpu"]["min_node_cpu_allocated"] == 0.0
     assert ov["data"]["cpu"]["max_node_cpu_allocated"] == 0.0
+    assert ov["data"]["cpu"]["max_node_free_cpu_cores"] == 8.0
+    assert ov["data"]["memory"]["max_node_free_mem_bytes"] is None
 
 
 def test_slurm_adapter_healthy_cluster(monkeypatch):
