@@ -97,7 +97,7 @@ def analyze_cluster(
         else alloc_ratio
     )
 
-    if pending_min >= thresholds.pending_min:
+    if pending_min >= thresholds.pending_min and unavail_min < thresholds.unavailable_nodes_min:
         if "capacity_pressure" in supported and alloc_min >= thresholds.capacity_pressure_alloc_min:
             findings.append(
                 Finding(
@@ -112,11 +112,7 @@ def analyze_cluster(
                     },
                 )
             )
-        elif (
-            "stranded_capacity" in supported
-            and alloc_ratio < thresholds.capacity_pressure_alloc_min
-            and unavail_min < thresholds.unavailable_nodes_min
-        ):
+        elif "stranded_capacity" in supported and alloc_ratio < thresholds.capacity_pressure_alloc_min:
             idle_total = data["cpu"].get("idle")
             max_idle = data["cpu"].get("max_node_idle")
             if idle_total is not None and idle_total > 0:

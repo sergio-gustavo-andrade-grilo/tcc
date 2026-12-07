@@ -76,10 +76,6 @@ class Finding(BaseModel):
 
 
 class DiagnosisReport(BaseModel):
-    findings: list[Finding] = Field(
-        default_factory=list,
-        description="List of detected anomalies. Empty list if all clusters are healthy.",
-    )
     summary: str = Field(
         ...,
         min_length=1,
@@ -90,12 +86,27 @@ class DiagnosisReport(BaseModel):
             "remediation recommendations."
         ),
     )
+    findings: list[Finding] = Field(
+        default_factory=list,
+        description="List of detected anomalies. Empty list if all clusters are healthy.",
+    )
 
 
-def envelope(cluster: str, window_s: int, data: dict, missing: list[str]) -> dict:
+def envelope(
+    cluster: str,
+    window_s: int,
+    data: dict,
+    missing: list[str],
+    eval_time: float | None = None,
+) -> dict:
     """Every tool answer has this shape, so the agent can see what is missing."""
+    as_of_dt = (
+        datetime.fromtimestamp(eval_time, tz=timezone.utc)
+        if eval_time is not None
+        else datetime.now(timezone.utc)
+    )
     return {
-        "as_of": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "as_of": as_of_dt.isoformat(timespec="seconds"),
         "window_s": window_s,
         "cluster": cluster,
         "data_quality": {"missing_series": sorted(set(missing))},

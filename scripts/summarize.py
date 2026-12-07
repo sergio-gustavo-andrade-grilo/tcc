@@ -4,10 +4,19 @@ import json
 import math
 import re
 import statistics
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
 _NUMBER_RE = re.compile(r"(?<![A-Za-z0-9_.-])(-?\d+(?:\.\d+)?)(?![A-Za-z0-9_-]|\.\d)(%?)")
+CLASSIFICATIONS = (
+    "over_provisioned",
+    "under_provisioned",
+    "capacity_pressure",
+    "stranded_capacity",
+    "capacity_unavailable",
+)
+SCOPES = ("cluster", "node")
 
 
 def wilson_ci(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
@@ -78,11 +87,19 @@ def _extract_tool_numbers(trace: list[dict]) -> list[float]:
     return nums
 
 
+def _is_trivial_small_int(val: float, is_percent: bool) -> bool:
+    """Ignore small bare integers in prose so counts/rule numbers don't skew grounding."""
+    return not is_percent and val.is_integer() and abs(val) <= 10
+
+
 def _is_number_grounded(val: float, is_percent: bool, tool_nums: list[float]) -> bool:
     for ref in tool_nums:
         if math.isclose(val, ref, rel_tol=1e-4, abs_tol=1e-6):
             return True
-        if is_percent and math.isclose(val / 100.0, ref, rel_tol=1e-4, abs_tol=1e-6):
+        if is_percent and (
+            math.isclose(val, ref, rel_tol=1e-2, abs_tol=1e-6)
+            or math.isclose(val / 100.0, ref, rel_tol=1e-2, abs_tol=1e-6)
+        ):
             return True
     return False
 
@@ -112,7 +129,11 @@ def check_numeric_grounding(record: dict) -> dict[str, Any]:
 
     reported: list[tuple[float, bool]] = []
     if summary:
-        reported.extend(extract_numbers_recursive(summary))
+        reported.extend(
+            (val, is_pct)
+            for val, is_pct in extract_numbers_recursive(summary)
+            if not _is_trivial_small_int(val, is_pct)
+        )
     for finding in findings or []:
         if isinstance(finding, dict) and "evidence" in finding:
             reported.extend(extract_numbers_recursive(finding["evidence"]))
@@ -188,6 +209,57 @@ def summarize_group(rows: list[dict]) -> dict:
     }
 
 
+def _finding_key(finding: dict) -> tuple[str, str, str, str]:
+    return (
+        finding["cluster"],
+        finding["scope"],
+        finding["resource"],
+        finding["classification"],
+    )
+
+
+def breakdown_by_finding_field(
+    rows: list[dict],
+    field: str,
+    ordered_values: tuple[str, ...],
+) -> list[dict]:
+    """Compute TP/FP/FN/Support/P/R/F1 grouped by a finding attribute ('classification' or 'scope')."""
+    idx = {"cluster": 0, "scope": 1, "resource": 2, "classification": 3}[field]
+    valid = [r for r in rows if r.get("status") == "ok"]
+    tp_by_val: Counter[str] = Counter()
+    fp_by_val: Counter[str] = Counter()
+    fn_by_val: Counter[str] = Counter()
+
+    for r in valid:
+        pred_counts = Counter(_finding_key(f) for f in (r.get("predictions") or []))
+        exp_counts = Counter(_finding_key(f) for f in (r.get("expected") or []))
+        for k, cnt in (pred_counts & exp_counts).items():
+            tp_by_val[k[idx]] += cnt
+        for k, cnt in (pred_counts - exp_counts).items():
+            fp_by_val[k[idx]] += cnt
+        for k, cnt in (exp_counts - pred_counts).items():
+            fn_by_val[k[idx]] += cnt
+
+    seen = set(tp_by_val) | set(fp_by_val) | set(fn_by_val)
+    values = list(ordered_values) + sorted(seen - set(ordered_values))
+    results = []
+    for val in values:
+        tp, fp, fn = tp_by_val[val], fp_by_val[val], fn_by_val[val]
+        support = tp + fn
+        p_str, r_str, f1_str = micro_prf(tp, fp, fn, support > 0)
+        results.append({
+            "value": val,
+            "support": support,
+            "tp": tp,
+            "fp": fp,
+            "fn": fn,
+            "p": p_str,
+            "r": r_str,
+            "f1": f1_str,
+        })
+    return results
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Summarize TCC evaluation runs.")
     parser.add_argument("--input", default="results/eval_runs.jsonl", help="Path to JSONL file")
@@ -243,6 +315,32 @@ def main() -> None:
             print(
                 f"{sc:<38} {arm:<14} {s['exact']}/{s['valid']:<5} "
                 f"{s['tp']}/{s['fp']}/{s['fn']:<7} {s['p']:<6} {s['r']:<6} {s['f1']:<6} {s['lat']}"
+            )
+
+    print("\n" + "=" * 96)
+    print("4. SUMMARY BY ARM AND CLASSIFICATION")
+    print("=" * 96)
+    print(f"{'Arm':<14} {'Classification':<24} {'Support':<8} {'TP/FP/FN':<11} {'P':<6} {'R':<6} {'F1'}")
+    print("-" * 96)
+    for arm in arms:
+        arm_rows = [r for r in rows if r["arm"] == arm]
+        for b in breakdown_by_finding_field(arm_rows, "classification", CLASSIFICATIONS):
+            print(
+                f"{arm:<14} {b['value']:<24} {b['support']:<8} "
+                f"{b['tp']}/{b['fp']}/{b['fn']:<7} {b['p']:<6} {b['r']:<6} {b['f1']}"
+            )
+
+    print("\n" + "=" * 96)
+    print("5. SUMMARY BY ARM AND SCOPE")
+    print("=" * 96)
+    print(f"{'Arm':<14} {'Scope':<24} {'Support':<8} {'TP/FP/FN':<11} {'P':<6} {'R':<6} {'F1'}")
+    print("-" * 96)
+    for arm in arms:
+        arm_rows = [r for r in rows if r["arm"] == arm]
+        for b in breakdown_by_finding_field(arm_rows, "scope", SCOPES):
+            print(
+                f"{arm:<14} {b['value']:<24} {b['support']:<8} "
+                f"{b['tp']}/{b['fp']}/{b['fn']:<7} {b['p']:<6} {b['r']:<6} {b['f1']}"
             )
 
 

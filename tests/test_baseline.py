@@ -105,6 +105,19 @@ def test_draining_with_pressure_emits_only_capacity_unavailable(monkeypatch):
     findings = baseline.analyze_cluster("hpc-1", window_s=45)
     assert [f.classification for f in findings] == ["capacity_unavailable"]
 
+    # Even when alloc_min >= 0.85 while a node is unavailable/draining, do NOT emit capacity_pressure
+    ov_high_alloc = _slurm_overview(
+        alloc_ratio=0.90,
+        alloc_min=0.90,
+        pending_min=2,
+        unavail_min=1,
+        idle=None,
+        max_node_idle=None,
+    )
+    monkeypatch.setattr(baseline, "get_adapter", lambda c: _FakeAdapter(c, ov_high_alloc, missing=["node_state", "usage"]))
+    findings_high = baseline.analyze_cluster("hpc-1", window_s=45)
+    assert [f.classification for f in findings_high] == ["capacity_unavailable"]
+
 
 def test_k8s_node_boundaries_and_missing_usage(monkeypatch):
     ov = {
