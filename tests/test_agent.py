@@ -110,6 +110,8 @@ def test_system_prompt_formats_thresholds_and_cluster_scope():
     assert "`stranded_capacity` is in `supported_diagnoses`" in SYSTEM_PROMPT
     assert "Pre-Submission Verification" in SYSTEM_PROMPT
     assert "explicitly check every condition and numeric threshold" in SYSTEM_PROMPT
+    assert "regardless of `pending_min`" in SYSTEM_PROMPT
+    assert "do NOT require pending jobs for `capacity_unavailable`" in SYSTEM_PROMPT
     custom = build_system_prompt(Thresholds(over_provisioned_alloc_min=0.80, capacity_pressure_alloc_min=0.90))
     assert "0.80" in custom
     assert "0.90" in custom
@@ -210,6 +212,65 @@ def test_agent_separate_no_tool_and_validation_retry_flags(monkeypatch):
     assert outcome["steps"] == 4
     assert outcome["diagnosis"]["findings"] == []
     assert "not supported" in outcome["trace"][1]["result"]
+    assert outcome["trace"][2]["result"] == "accepted"
+
+
+def test_agent_self_corrects_invalid_node_resource_on_retry(monkeypatch):
+    _install_mock_prometheus(monkeypatch)
+    llm = ScriptedLLM([
+        {"role": "assistant", "content": None, "tool_calls": [_tool_call("1", "list_clusters", {})]},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                _tool_call(
+                    "2",
+                    "submit_diagnosis",
+                    {
+                        "findings": [
+                            {
+                                "cluster": "tcc-a",
+                                "scope": "node",
+                                "resource": "kwok-node-99",
+                                "classification": "over_provisioned",
+                                "evidence": {"cpu_allocated_ratio": 0.8125, "cpu_utilization": 0.0312},
+                            }
+                        ],
+                        "summary": "Node kwok-node-99 is over-provisioned.",
+                    },
+                )
+            ],
+        },
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                _tool_call(
+                    "3",
+                    "submit_diagnosis",
+                    {
+                        "findings": [
+                            {
+                                "cluster": "tcc-a",
+                                "scope": "node",
+                                "resource": "kwok-node-1",
+                                "classification": "over_provisioned",
+                                "evidence": {"cpu_allocated_ratio": 0.8125, "cpu_utilization": 0.0312},
+                            }
+                        ],
+                        "summary": "Node kwok-node-1 is over-provisioned.",
+                    },
+                )
+            ],
+        },
+    ])
+
+    outcome = run_agent("Inspect tcc-a.", llm)
+    _assert_contract(outcome)
+    assert outcome["error"] is None
+    assert outcome["steps"] == 3
+    assert outcome["diagnosis"]["findings"][0]["resource"] == "kwok-node-1"
+    assert "unknown node 'kwok-node-99'" in outcome["trace"][1]["result"]
     assert outcome["trace"][2]["result"] == "accepted"
 
 

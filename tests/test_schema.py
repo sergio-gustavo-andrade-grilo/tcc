@@ -1,6 +1,7 @@
 import pytest
 from pydantic import ValidationError
 
+from tcc import tools as tools_mod
 from tcc.schema import ORCHESTRATOR_DIAGNOSES, DiagnosisReport, Finding, envelope
 from tcc.tools import validate_diagnosis
 
@@ -8,6 +9,12 @@ from tcc.tools import validate_diagnosis
 def test_diagnosis_report_empty_findings_valid():
     report = DiagnosisReport(findings=[], summary="All clusters healthy.")
     assert report.findings == []
+
+
+def test_diagnosis_report_declares_summary_before_findings():
+    assert list(DiagnosisReport.model_fields.keys()) == ["summary", "findings"]
+    props = list(DiagnosisReport.model_json_schema()["properties"].keys())
+    assert props == ["summary", "findings"]
 
 
 def test_diagnosis_report_summary_allows_up_to_1500_chars():
@@ -114,6 +121,63 @@ def test_validate_diagnosis_rejects_unknown_cluster():
         )
 
 
+def test_validate_diagnosis_rejects_cluster_scope_resource_mismatch():
+    supported = {"tcc-a": ORCHESTRATOR_DIAGNOSES["kubernetes"]}
+    bad = {
+        "findings": [
+            {
+                "cluster": "tcc-a",
+                "scope": "cluster",
+                "resource": "kwok-node-1",
+                "classification": "capacity_pressure",
+                "evidence": {"pending_min": 2, "cpu_allocated_ratio": 0.9},
+            }
+        ],
+        "summary": "Cluster pressure with wrong resource.",
+    }
+    with pytest.raises(ValueError, match="scope='cluster'.*resource='tcc-a'"):
+        validate_diagnosis(bad, supported_by_cluster=supported)
+
+
+def test_validate_diagnosis_validates_node_scope_against_adapter_nodes(monkeypatch):
+    class _FakeAdapter:
+        def list_nodes(self, limit=1000):
+            return envelope("tcc-a", 300, {"nodes": [{"id": "kwok-node-1"}, {"id": "kwok-node-2"}]}, [])
+
+    monkeypatch.setattr(tools_mod, "get_adapter", lambda cluster: _FakeAdapter())
+    supported = {"tcc-a": ORCHESTRATOR_DIAGNOSES["kubernetes"]}
+
+    valid = {
+        "findings": [
+            {
+                "cluster": "tcc-a",
+                "scope": "node",
+                "resource": "kwok-node-1",
+                "classification": "over_provisioned",
+                "evidence": {"cpu_allocated_ratio": 0.8, "cpu_utilization": 0.05},
+            }
+        ],
+        "summary": "Node kwok-node-1 is over-provisioned.",
+    }
+    report = validate_diagnosis(valid, supported_by_cluster=supported)
+    assert report.findings[0].resource == "kwok-node-1"
+
+    bad_node = {
+        "findings": [
+            {
+                "cluster": "tcc-a",
+                "scope": "node",
+                "resource": "kwok-node-99",
+                "classification": "over_provisioned",
+                "evidence": {"cpu_allocated_ratio": 0.8, "cpu_utilization": 0.05},
+            }
+        ],
+        "summary": "Unknown node.",
+    }
+    with pytest.raises(ValueError, match="unknown node 'kwok-node-99' for cluster 'tcc-a'.*kwok-node-1"):
+        validate_diagnosis(bad_node, supported_by_cluster=supported)
+
+
 def test_envelope_deduplicates_and_sorts_missing_series():
     env = envelope("tcc-a", 300, {"ok": True}, ["usage", "node_capacity", "usage"])
     assert env["cluster"] == "tcc-a"
@@ -121,3 +185,6 @@ def test_envelope_deduplicates_and_sorts_missing_series():
     assert env["data_quality"]["missing_series"] == ["node_capacity", "usage"]
     assert env["data"] == {"ok": True}
     assert "as_of" in env
+
+    frozen = envelope("tcc-a", 300, {"ok": True}, [], eval_time=1700000123.5)
+    assert frozen["as_of"] == "2023-11-14T22:15:23+00:00"

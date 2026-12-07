@@ -1,5 +1,6 @@
 """Controlled multi-orchestrator scenario runner and evaluation harness (Slurm + Kubernetes/KWOK)."""
 import argparse
+import random
 import subprocess
 import time
 from collections import Counter
@@ -24,6 +25,8 @@ SLURM_COMPOSE = [
 
 K8S_CONTEXT = "kwok-tcc-a"
 K8S_CLUSTER = "tcc-a"
+K8S_CONTEXT_B = "kwok-tcc-b"
+K8S_CLUSTER_B = "tcc-b"
 SLURM_CLUSTER = "hpc-1"
 AGENT_MAX_STEPS = 8
 
@@ -32,9 +35,9 @@ def _slurm_exec(cmd: str) -> None:
     subprocess.run([*SLURM_COMPOSE, "bash", "-lc", cmd], check=True, stdout=subprocess.DEVNULL)
 
 
-def _kubectl_apply(manifest: str) -> None:
+def _kubectl_apply(manifest: str, context: str = K8S_CONTEXT) -> None:
     subprocess.run(
-        ["kubectl", "--context", K8S_CONTEXT, "apply", "-f", "-"],
+        ["kubectl", "--context", context, "apply", "-f", "-"],
         input=manifest,
         text=True,
         check=True,
@@ -64,19 +67,28 @@ def reset_slurm() -> None:
     raise RuntimeError(f"reset_slurm failed: squeue not empty:\n{last_out}")
 
 
-def reset_k8s() -> None:
+def _has_kubectl_context(context: str) -> bool:
+    res = subprocess.run(
+        ["kubectl", "config", "get-contexts", context],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return res.returncode == 0
+
+
+def _reset_k8s_context(context: str) -> None:
     subprocess.run(
-        ["kubectl", "--context", K8S_CONTEXT, "delete", "pods", "--all", "--force", "--grace-period=0"],
+        ["kubectl", "--context", context, "delete", "pods", "--all", "--force", "--grace-period=0"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
     subprocess.run(
-        ["kubectl", "--context", K8S_CONTEXT, "delete", "node", "kwok-node-1", "kwok-node-2", "kwok-node-3", "--ignore-not-found"],
+        ["kubectl", "--context", context, "delete", "node", "kwok-node-1", "kwok-node-2", "kwok-node-3", "--ignore-not-found"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
     subprocess.run(
-        ["kubectl", "--context", K8S_CONTEXT, "apply", "-f", "infra/kwok/config/nodes.yaml"],
+        ["kubectl", "--context", context, "apply", "-f", "infra/kwok/config/nodes.yaml"],
         check=True,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -84,7 +96,7 @@ def reset_k8s() -> None:
     last_out = ""
     for _ in range(10):
         res = subprocess.run(
-            ["kubectl", "--context", K8S_CONTEXT, "get", "pods", "--no-headers"],
+            ["kubectl", "--context", context, "get", "pods", "--no-headers"],
             check=True,
             capture_output=True,
             text=True,
@@ -93,7 +105,13 @@ def reset_k8s() -> None:
         if not last_out:
             return
         time.sleep(1)
-    raise RuntimeError(f"reset_k8s failed: pods still present:\n{last_out}")
+    raise RuntimeError(f"reset_k8s ({context}) failed: pods still present:\n{last_out}")
+
+
+def reset_k8s(require_secondary: bool = False) -> None:
+    _reset_k8s_context(K8S_CONTEXT)
+    if require_secondary or _has_kubectl_context(K8S_CONTEXT_B):
+        _reset_k8s_context(K8S_CONTEXT_B)
 
 
 def _k8s_node(name: str, cpu: str = "4") -> str:
@@ -421,7 +439,127 @@ SCENARIOS = [
             },
         ],
     },
+    # ==================== MULTI-CLUSTER KUBERNETES SCENARIO (tcc-a + tcc-b) ====================
+    {
+        "id": "k8s_multi_cluster_concurrent",
+        "orchestrator": "kubernetes",
+        "clusters": [K8S_CLUSTER, K8S_CLUSTER_B],
+        "category": "positive",
+        "window_s": 30,
+        "wait_s": 55,
+        "setup": lambda: (
+            _kubectl_apply(
+                _k8s_pod("multi-k8s-over-prov", "26", "32Gi", "1", "2Gi", node="kwok-node-1"),
+                context=K8S_CONTEXT,
+            ),
+            _kubectl_apply(
+                _k8s_pod("multi-k8s-under-prov", "16", "32Gi", "29", "16Gi", node="kwok-node-1"),
+                context=K8S_CONTEXT_B,
+            ),
+        ),
+        "expected": [
+            {
+                "cluster": K8S_CLUSTER,
+                "scope": "node",
+                "resource": "kwok-node-1",
+                "classification": "over_provisioned",
+            },
+            {
+                "cluster": K8S_CLUSTER_B,
+                "scope": "node",
+                "resource": "kwok-node-1",
+                "classification": "under_provisioned",
+            },
+        ],
+    },
+    # ==================== OUT-OF-SAMPLE HOLDOUT SCENARIOS ====================
+    {
+        "id": "holdout_k8s_over_provisioned",
+        "orchestrator": "kubernetes",
+        "cluster": K8S_CLUSTER,
+        "category": "positive",
+        "window_s": 30,
+        "wait_s": 55,
+        "setup": lambda: _kubectl_apply(
+            _k8s_pod("holdout-over-prov", "24", "48Gi", "5760m", "8Gi", node="kwok-node-1")
+        ),
+        "expected": [
+            {
+                "cluster": K8S_CLUSTER,
+                "scope": "node",
+                "resource": "kwok-node-1",
+                "classification": "over_provisioned",
+            }
+        ],
+    },
+    {
+        "id": "holdout_k8s_under_provisioned",
+        "orchestrator": "kubernetes",
+        "cluster": K8S_CLUSTER,
+        "category": "positive",
+        "window_s": 30,
+        "wait_s": 55,
+        "setup": lambda: _kubectl_apply(
+            _k8s_pod("holdout-under-prov", "19200m", "40Gi", "28160m", "24Gi", node="kwok-node-1")
+        ),
+        "expected": [
+            {
+                "cluster": K8S_CLUSTER,
+                "scope": "node",
+                "resource": "kwok-node-1",
+                "classification": "under_provisioned",
+            }
+        ],
+    },
+    {
+        "id": "holdout_k8s_transient_burst",
+        "orchestrator": "kubernetes",
+        "cluster": K8S_CLUSTER,
+        "category": "transient",
+        "window_s": 45,
+        "wait_s": 20,
+        "setup": lambda: _kubectl_apply(
+            "---\n".join([
+                _k8s_pod("holdout-fill-node", "30", "32Gi", "24", "16Gi", node="kwok-node-1"),
+                _k8s_pod("holdout-transient-pending", "4", "8Gi", "1", "1Gi"),
+            ])
+        ),
+        "expected": [],
+    },
+    {
+        "id": "holdout_slurm_capacity_pressure",
+        "orchestrator": "slurm",
+        "cluster": SLURM_CLUSTER,
+        "category": "positive",
+        "window_s": 45,
+        "wait_s": 70,
+        "setup": lambda: (
+            _slurm_exec('sbatch -w compute-1 -c4 -o /dev/null --wrap "sleep 600"'),
+            _slurm_exec('sbatch -w compute-2 -c3 -o /dev/null --wrap "sleep 600"'),
+            _slurm_exec('sbatch -c2 -o /dev/null --wrap "sleep 600"'),
+        ),
+        "expected": [
+            {
+                "cluster": SLURM_CLUSTER,
+                "scope": "cluster",
+                "resource": SLURM_CLUSTER,
+                "classification": "capacity_pressure",
+            }
+        ],
+    },
 ]
+
+EXTENDED_SCENARIO_IDS = {"k8s_multi_cluster_concurrent"}
+
+
+def scenario_suite(scenario: dict) -> str:
+    """Return suite bucket ('base', 'extended', or 'holdout') for a scenario."""
+    sid = scenario["id"]
+    if sid.startswith("holdout_"):
+        return "holdout"
+    if sid in EXTENDED_SCENARIO_IDS:
+        return "extended"
+    return "base"
 
 
 def _finding_key(finding: dict) -> tuple[str, str, str, str]:
@@ -470,6 +608,13 @@ def _agent_task(scenario: dict) -> str:
     return f"Inspect all active clusters ({joined}) using window_s={scenario['window_s']} and submit the structured diagnosis."
 
 
+def shuffle_scenarios_for_repeat(scenarios: list[dict], seed: int, repeat: int) -> list[dict]:
+    """Return a deterministically shuffled copy of scenarios for a given seed and repeat index."""
+    ordered = list(scenarios)
+    random.Random(seed + repeat).shuffle(ordered)
+    return ordered
+
+
 def _agent_eval_metadata(llm: LLMClient, stats: list[dict], max_steps: int) -> dict:
     """Collect per-run LLM execution and API response metadata for reproducibility."""
     api_models = [s.get("model") for s in stats if s.get("model")]
@@ -489,8 +634,20 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Run controlled multi-orchestrator evaluation suite.")
     parser.add_argument("--arms", nargs="+", default=["deterministic", "agent"], choices=["deterministic", "agent"])
     parser.add_argument("--orchestrator", choices=["all", "slurm", "kubernetes", "multi"], default="all")
+    parser.add_argument(
+        "--suite",
+        choices=["all", "base", "extended", "holdout"],
+        default="all",
+        help="Scenario suite to run: 'base' (original 16), 'extended' (k8s multi-cluster), 'holdout' (out-of-sample), or 'all' (default).",
+    )
     parser.add_argument("--only", nargs="*", help="Optional subset of scenario IDs to run.")
     parser.add_argument("--repeats", type=int, default=1, help="Number of full suite repetitions (default: 1).")
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Random seed for deterministic scenario shuffling per repeat (default: 42).",
+    )
     parser.add_argument("--out", default="results/eval_runs.jsonl")
     args = parser.parse_args()
 
@@ -499,9 +656,11 @@ def main() -> None:
 
     scenarios = [
         s for s in SCENARIOS
-        if (args.orchestrator == "all" or s["orchestrator"] == args.orchestrator)
+        if (args.suite == "all" or scenario_suite(s) == args.suite)
+        and (args.orchestrator == "all" or s["orchestrator"] == args.orchestrator)
         and (not args.only or s["id"] in args.only)
     ]
+    require_tcc_b = any(K8S_CLUSTER_B in _scenario_clusters(sc) for sc in scenarios)
     llm = LLMClient(temperature=0.0) if "agent" in args.arms else None
     run_id = new_run_id()
 
@@ -521,11 +680,11 @@ def main() -> None:
 
     try:
         for repeat in range(1, args.repeats + 1):
-            for sc in scenarios:
+            for sc in shuffle_scenarios_for_repeat(scenarios, args.seed, repeat):
                 repeat_tag = f" (repeat {repeat}/{args.repeats})" if args.repeats > 1 else ""
                 print(f"\n=== Scenario: {sc['id']} [{sc['orchestrator']}/{sc['category']}]{repeat_tag} ===")
                 reset_slurm()
-                reset_k8s()
+                reset_k8s(require_secondary=require_tcc_b)
                 time.sleep(16)
                 sc["setup"]()
                 setup_done_t = time.time()
@@ -541,6 +700,21 @@ def main() -> None:
                     if "deterministic" in args.arms:
                         totals["deterministic"]["runs"] += 1
                         repro = reproducibility_metadata(model="deterministic", prompt=None, run_id=run_id)
+                        det_base_record = {
+                            **repro,
+                            "seed": args.seed,
+                            "repeat": repeat,
+                            "arm": "deterministic",
+                            "orchestrator": sc["orchestrator"],
+                            "scenario": sc["id"],
+                            "category": sc["category"],
+                            "window_s": sc["window_s"],
+                            "observed_at_s": observed_at_s,
+                            "eval_time": eval_ts,
+                            "retries": 0,
+                            "expected": sc["expected"],
+                            "trace": [],
+                        }
                         t0 = time.perf_counter()
                         try:
                             rep = run_deterministic(clusters=_scenario_clusters(sc), window_s=sc["window_s"])
@@ -553,25 +727,14 @@ def main() -> None:
                             totals["deterministic"]["latencies"].append(lat)
                             print(f"  [deterministic] preds={preds} | TP={tp} FP={fp} FN={fn} | {lat}s")
                             append_record(args.out, {
-                                **repro,
-                                "repeat": repeat,
-                                "arm": "deterministic",
-                                "orchestrator": sc["orchestrator"],
-                                "scenario": sc["id"],
-                                "category": sc["category"],
-                                "window_s": sc["window_s"],
-                                "observed_at_s": observed_at_s,
-                                "eval_time": eval_ts,
-                                "retries": 0,
+                                **det_base_record,
                                 "status": "ok",
                                 "predictions": preds,
-                                "expected": sc["expected"],
                                 "tp": tp,
                                 "fp": fp,
                                 "fn": fn,
                                 "latency_s": lat,
                                 "summary": rep.summary,
-                                "trace": [],
                                 "error": None,
                             })
                         except Exception as exc:
@@ -580,25 +743,14 @@ def main() -> None:
                             totals["deterministic"]["latencies"].append(lat)
                             print(f"  [deterministic] FAILURE: {exc} | {lat}s")
                             append_record(args.out, {
-                                **repro,
-                                "repeat": repeat,
-                                "arm": "deterministic",
-                                "orchestrator": sc["orchestrator"],
-                                "scenario": sc["id"],
-                                "category": sc["category"],
-                                "window_s": sc["window_s"],
-                                "observed_at_s": observed_at_s,
-                                "eval_time": eval_ts,
-                                "retries": 0,
+                                **det_base_record,
                                 "status": "error",
                                 "predictions": None,
-                                "expected": sc["expected"],
                                 "tp": None,
                                 "fp": None,
                                 "fn": None,
                                 "latency_s": lat,
                                 "summary": None,
-                                "trace": [],
                                 "error": str(exc),
                             })
 
@@ -632,6 +784,7 @@ def main() -> None:
                         base_record = {
                             **repro,
                             **agent_meta,
+                            "seed": args.seed,
                             "repeat": repeat,
                             "arm": "agent",
                             "orchestrator": sc["orchestrator"],
@@ -681,10 +834,10 @@ def main() -> None:
     finally:
         prometheus.set_eval_time(None)
         reset_slurm()
-        reset_k8s()
+        reset_k8s(require_secondary=require_tcc_b)
 
     print("\n" + "=" * 70)
-    print(f"SUMMARY (run_id={run_id}, orchestrator={args.orchestrator}, repeats={args.repeats})")
+    print(f"SUMMARY (run_id={run_id}, suite={args.suite}, orchestrator={args.orchestrator}, repeats={args.repeats}, seed={args.seed})")
     print("=" * 70)
     for arm, st in totals.items():
         runs = st["runs"]

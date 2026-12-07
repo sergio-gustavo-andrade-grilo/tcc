@@ -60,8 +60,13 @@ def discover_clusters() -> list[dict]:
 class ClusterAdapter(ABC):
     orchestrator: str
 
-    def __init__(self, cluster: str) -> None:
+    def __init__(self, cluster: str, eval_time: float | None = None) -> None:
         self.cluster = cluster
+        self.eval_time = eval_time
+
+    def _envelope(self, window_s: int, data: dict, missing: list[str]) -> dict:
+        eval_time = self.eval_time if self.eval_time is not None else prometheus.get_eval_time()
+        return envelope(self.cluster, window_s, data, missing, eval_time=eval_time)
 
     @abstractmethod
     def overview(self, window_s: int = 300) -> dict: ...
@@ -227,7 +232,7 @@ class KubernetesAdapter(ClusterAdapter):
                 "pending_min": pending_sustained,
             },
         }
-        return envelope(self.cluster, window_s, data, missing)
+        return self._envelope(window_s, data, missing)
 
     def list_nodes(self, state: str | None = None, sort_by: str = "cpu_utilization",
                    limit: int = 20, window_s: int = 300) -> dict:
@@ -237,7 +242,7 @@ class KubernetesAdapter(ClusterAdapter):
         if state:
             nodes = [n for n in nodes if n["state"] == state]
         nodes.sort(key=lambda n: n[sort_by] if n[sort_by] is not None else -1, reverse=True)
-        return envelope(self.cluster, window_s, {"nodes": nodes[:limit], "total": len(nodes)}, missing)
+        return self._envelope(window_s, {"nodes": nodes[:limit], "total": len(nodes)}, missing)
 
 
 class SlurmAdapter(ClusterAdapter):
@@ -428,7 +433,7 @@ class SlurmAdapter(ClusterAdapter):
                 "cpu_allocated_ratio_min": round(alloc_ratio_min, 4) if alloc_ratio_min is not None else cpu_alloc_ratio,
             },
         }
-        return envelope(self.cluster, window_s, data, missing)
+        return self._envelope(window_s, data, missing)
 
     def list_nodes(self, state: str | None = None, sort_by: str = "cpu_allocated_ratio",
                    limit: int = 20, window_s: int = 300) -> dict:
@@ -438,13 +443,13 @@ class SlurmAdapter(ClusterAdapter):
         if state:
             nodes = [n for n in nodes if n["state"] == state]
         nodes.sort(key=lambda n: n[sort_by] if n[sort_by] is not None else -1, reverse=True)
-        return envelope(self.cluster, window_s, {"nodes": nodes[:limit], "total": len(nodes)}, missing)
+        return self._envelope(window_s, {"nodes": nodes[:limit], "total": len(nodes)}, missing)
 
 
-def get_adapter(cluster: str) -> ClusterAdapter:
+def get_adapter(cluster: str, eval_time: float | None = None) -> ClusterAdapter:
     for c in discover_clusters():
         if c["id"] == cluster:
             if c["orchestrator"] == "slurm":
-                return SlurmAdapter(cluster)
-            return KubernetesAdapter(cluster)
+                return SlurmAdapter(cluster, eval_time=eval_time)
+            return KubernetesAdapter(cluster, eval_time=eval_time)
     raise ValueError(f"unknown cluster: {cluster}")

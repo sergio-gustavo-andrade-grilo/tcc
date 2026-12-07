@@ -298,3 +298,33 @@ def test_captured_slurm_fixtures_verify_openmetrics_semantics():
     assert 'slurm_node_cpus_effective{node="compute-2"} 4' in draining_text
     assert "slurm_nodes_drain 0" in draining_text
     assert "slurm_nodes_draining 1" in draining_text
+
+
+def test_adapters_format_as_of_from_eval_time(monkeypatch):
+    def resolver(q: str) -> list[dict]:
+        if q.startswith("kube_node_info"):
+            return [_sample({"node": "n1"})]
+        if q.startswith("slurm_node_cpus{"):
+            return [_sample({"node": "compute-1"}, 4)]
+        return []
+
+    _mock_prometheus(monkeypatch, resolver)
+    frozen_ts = 1700000123.5
+    expected_iso = "2023-11-14T22:15:23+00:00"
+
+    try:
+        prom_mod.set_eval_time(frozen_ts)
+        k8s = KubernetesAdapter("tcc-a")
+        assert k8s.overview(window_s=30)["as_of"] == expected_iso
+        assert k8s.list_nodes(window_s=30)["as_of"] == expected_iso
+
+        slurm = SlurmAdapter("hpc-1")
+        assert slurm.overview(window_s=45)["as_of"] == expected_iso
+        assert slurm.list_nodes(window_s=45)["as_of"] == expected_iso
+
+        # Explicit adapter eval_time overrides or works without global eval_time
+        prom_mod.set_eval_time(None)
+        k8s_explicit = KubernetesAdapter("tcc-a", eval_time=1700000200.0)
+        assert k8s_explicit.overview(window_s=30)["as_of"] == "2023-11-14T22:16:40+00:00"
+    finally:
+        prom_mod.set_eval_time(None)

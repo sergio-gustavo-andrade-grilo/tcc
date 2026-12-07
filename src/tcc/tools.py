@@ -78,7 +78,7 @@ def validate_diagnosis(
     args: dict,
     supported_by_cluster: dict[str, set[str] | list[str]] | None = None,
 ) -> DiagnosisReport:
-    """Validate structured diagnosis schema and per-cluster orchestrator classifications."""
+    """Validate structured diagnosis schema, per-cluster classifications, and resource scope."""
     report = DiagnosisReport.model_validate(args)
     if not report.findings:
         return report
@@ -92,6 +92,7 @@ def validate_diagnosis(
     else:
         allowed_map = {k: set(v) for k, v in supported_by_cluster.items()}
 
+    nodes_by_cluster: dict[str, list[str]] = {}
     for finding in report.findings:
         allowed = allowed_map.get(finding.cluster)
         if allowed is None:
@@ -103,6 +104,29 @@ def validate_diagnosis(
                 f"classification '{finding.classification}' is not supported by cluster "
                 f"'{finding.cluster}' (supported: {sorted(allowed)})"
             )
+        if finding.scope == "cluster":
+            if finding.resource != finding.cluster:
+                raise ValueError(
+                    f"finding with scope='cluster' must have resource='{finding.cluster}', "
+                    f"got '{finding.resource}'"
+                )
+        elif finding.scope == "node":
+            if finding.cluster not in nodes_by_cluster:
+                try:
+                    nodes_env = get_adapter(finding.cluster).list_nodes(limit=1000)
+                except PrometheusError as error:
+                    raise ValueError(
+                        f"cannot verify nodes for cluster '{finding.cluster}': {error}"
+                    ) from error
+                nodes_by_cluster[finding.cluster] = sorted(
+                    n["id"] for n in (nodes_env.get("data") or {}).get("nodes") or []
+                )
+            known_nodes = nodes_by_cluster[finding.cluster]
+            if finding.resource not in known_nodes:
+                raise ValueError(
+                    f"unknown node '{finding.resource}' for cluster '{finding.cluster}'; "
+                    f"known nodes: {known_nodes}"
+                )
     return report
 
 

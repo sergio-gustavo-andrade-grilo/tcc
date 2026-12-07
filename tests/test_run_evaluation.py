@@ -1,7 +1,20 @@
 import json
+import subprocess
 
-from scripts.run_evaluation import SCENARIOS, _agent_eval_metadata, metrics_from_counts, score_predictions
+from scripts import run_evaluation as run_eval_mod
+from scripts.run_evaluation import (
+    SCENARIOS,
+    _agent_eval_metadata,
+    metrics_from_counts,
+    scenario_suite,
+    score_predictions,
+    shuffle_scenarios_for_repeat,
+)
+from tcc.schema import DiagnosisReport
 from scripts.summarize import (
+    CLASSIFICATIONS,
+    SCOPES,
+    breakdown_by_finding_field,
     check_numeric_grounding,
     extract_numbers_recursive,
     mean_std,
@@ -47,14 +60,27 @@ def test_metrics_from_counts():
 def test_scenarios_structural_invariants():
     ids = [sc["id"] for sc in SCENARIOS]
     assert len(ids) == len(set(ids))
+    assert len(SCENARIOS) == 21
     assert "k8s_boundary_full_no_pending" in ids
     assert "slurm_positive_draining_with_pending" in ids
+    assert "k8s_multi_cluster_concurrent" in ids
+    assert {
+        "holdout_k8s_over_provisioned",
+        "holdout_k8s_under_provisioned",
+        "holdout_k8s_transient_burst",
+        "holdout_slurm_capacity_pressure",
+    } <= set(ids)
     assert any(sc["orchestrator"] == "multi" for sc in SCENARIOS)
+
+    suites = [scenario_suite(sc) for sc in SCENARIOS]
+    assert suites.count("base") == 16
+    assert suites.count("extended") == 1
+    assert suites.count("holdout") == 4
 
     for sc in SCENARIOS:
         for exp in sc["expected"]:
             assert {"cluster", "scope", "resource", "classification"} <= set(exp.keys())
-            orch = "kubernetes" if exp["cluster"] == "tcc-a" else "slurm"
+            orch = "kubernetes" if exp["cluster"] in ("tcc-a", "tcc-b") else "slurm"
             assert exp["classification"] in ORCHESTRATOR_DIAGNOSES[orch]
 
 
@@ -144,10 +170,31 @@ def test_extract_numbers_recursive_and_check_numeric_grounding():
         ],
     }
     res = check_numeric_grounding(grounded_rec)
-    assert res["total"] == 7
-    assert res["grounded"] == 7
+    # Summary small ints (2, 1) are ignored; 0.75, 75%, plus 3 evidence values = 5 checked
+    assert res["total"] == 5
+    assert res["grounded"] == 5
     assert res["rate"] == 1.0
     assert res["ungrounded"] == []
+
+    rounded_pct_rec = {
+        "arm": "agent",
+        "status": "ok",
+        "summary": "Rule 5: node kwok-node-1 has 1 ready node and 90.6% CPU utilization.",
+        "predictions": [],
+        "trace": [
+            {
+                "tool": "list_nodes",
+                "arguments": {"cluster": "tcc-a"},
+                "result": json.dumps({"nodes": [{"id": "kwok-node-1", "cpu_utilization": 0.9063}]}),
+            },
+            {"tool": "submit_diagnosis", "arguments": {}, "result": "accepted"},
+        ],
+    }
+    res_pct = check_numeric_grounding(rounded_pct_rec)
+    assert res_pct["total"] == 1
+    assert res_pct["grounded"] == 1
+    assert res_pct["rate"] == 1.0
+    assert res_pct["ungrounded"] == []
 
     ungrounded_rec = {
         **grounded_rec,
@@ -159,6 +206,62 @@ def test_extract_numbers_recursive_and_check_numeric_grounding():
     assert res_bad["grounded"] == 0
     assert res_bad["rate"] == 0.0
     assert res_bad["ungrounded"] == [99.0, 42.5]
+
+
+def test_breakdown_by_finding_field():
+    rows = [
+        {
+            "status": "ok",
+            "expected": [
+                {"cluster": "tcc-a", "scope": "node", "resource": "kwok-node-1", "classification": "over_provisioned"},
+                {"cluster": "hpc-1", "scope": "cluster", "resource": "hpc-1", "classification": "capacity_unavailable"},
+            ],
+            "predictions": [
+                {"cluster": "tcc-a", "scope": "node", "resource": "kwok-node-1", "classification": "over_provisioned"},
+            ],
+        },
+        {
+            "status": "ok",
+            "expected": [],
+            "predictions": [
+                {"cluster": "tcc-a", "scope": "node", "resource": "kwok-node-1", "classification": "over_provisioned"},
+            ],
+        },
+        {
+            "status": "error",
+            "expected": [
+                {"cluster": "hpc-1", "scope": "cluster", "resource": "hpc-1", "classification": "capacity_pressure"},
+            ],
+            "predictions": None,
+        },
+    ]
+
+    by_cls = {r["value"]: r for r in breakdown_by_finding_field(rows, "classification", CLASSIFICATIONS)}
+    assert by_cls["over_provisioned"] == {
+        "value": "over_provisioned",
+        "support": 1,
+        "tp": 1,
+        "fp": 1,
+        "fn": 0,
+        "p": "0.500",
+        "r": "1.000",
+        "f1": "0.667",
+    }
+    assert by_cls["capacity_unavailable"] == {
+        "value": "capacity_unavailable",
+        "support": 1,
+        "tp": 0,
+        "fp": 0,
+        "fn": 1,
+        "p": "1.000",
+        "r": "0.000",
+        "f1": "0.000",
+    }
+    assert by_cls["capacity_pressure"]["support"] == 0
+
+    by_scope = {r["value"]: r for r in breakdown_by_finding_field(rows, "scope", SCOPES)}
+    assert by_scope["node"]["tp"] == 1 and by_scope["node"]["fp"] == 1 and by_scope["node"]["fn"] == 0
+    assert by_scope["cluster"]["tp"] == 0 and by_scope["cluster"]["fp"] == 0 and by_scope["cluster"]["fn"] == 1
 
 
 def test_summarize_group_and_helpers():
@@ -205,3 +308,67 @@ def test_summarize_group_and_helpers():
     assert summary["tp"] == 1 and summary["fp"] == 0 and summary["fn"] == 0
     assert summary["grounding_rate"] == 1.0
     assert summary["grounding"] == "100.0%"
+
+
+def test_shuffle_scenarios_for_repeat_deterministic():
+    original_ids = [sc["id"] for sc in SCENARIOS]
+    r1_a = [sc["id"] for sc in shuffle_scenarios_for_repeat(SCENARIOS, seed=42, repeat=1)]
+    r1_b = [sc["id"] for sc in shuffle_scenarios_for_repeat(SCENARIOS, seed=42, repeat=1)]
+    r2 = [sc["id"] for sc in shuffle_scenarios_for_repeat(SCENARIOS, seed=42, repeat=2)]
+    other_seed = [sc["id"] for sc in shuffle_scenarios_for_repeat(SCENARIOS, seed=99, repeat=1)]
+
+    assert r1_a == r1_b
+    assert set(r1_a) == set(original_ids)
+    assert r1_a != original_ids
+    assert r1_a != r2
+    assert r1_a != other_seed
+    # Does not mutate input list
+    assert [sc["id"] for sc in SCENARIOS] == original_ids
+
+
+def test_run_evaluation_logs_seed_and_shuffles_per_repeat(monkeypatch, tmp_path):
+    out_path = tmp_path / "eval.jsonl"
+    holdout_scenarios = [sc for sc in SCENARIOS if scenario_suite(sc) == "holdout"]
+    for sc in holdout_scenarios:
+        monkeypatch.setitem(sc, "setup", lambda: None)
+        monkeypatch.setitem(sc, "wait_s", 0)
+
+    monkeypatch.setattr(run_eval_mod, "reset_slurm", lambda: None)
+    monkeypatch.setattr(run_eval_mod, "reset_k8s", lambda require_secondary=False: None)
+    monkeypatch.setattr(run_eval_mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        run_eval_mod.subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(a[0] if a else [], 0, stdout="", stderr=""),
+    )
+    monkeypatch.setattr(
+        run_eval_mod,
+        "run_deterministic",
+        lambda clusters=None, window_s=300: DiagnosisReport(findings=[], summary="ok"),
+    )
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "run_evaluation",
+            "--arms",
+            "deterministic",
+            "--suite",
+            "holdout",
+            "--repeats",
+            "2",
+            "--seed",
+            "123",
+            "--out",
+            str(out_path),
+        ],
+    )
+
+    run_eval_mod.main()
+
+    records = [json.loads(line) for line in out_path.read_text(encoding="utf-8").splitlines()]
+    assert len(records) == len(holdout_scenarios) * 2
+    assert all(r["seed"] == 123 for r in records)
+    r1_order = [r["scenario"] for r in records if r["repeat"] == 1]
+    r2_order = [r["scenario"] for r in records if r["repeat"] == 2]
+    assert r1_order == [sc["id"] for sc in shuffle_scenarios_for_repeat(holdout_scenarios, 123, 1)]
+    assert r2_order == [sc["id"] for sc in shuffle_scenarios_for_repeat(holdout_scenarios, 123, 2)]
