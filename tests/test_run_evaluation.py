@@ -62,7 +62,7 @@ def test_metrics_from_counts():
 def test_scenarios_structural_invariants():
     ids = [sc["id"] for sc in SCENARIOS]
     assert len(ids) == len(set(ids))
-    assert len(SCENARIOS) == 21
+    assert len(SCENARIOS) == 23
     assert "k8s_boundary_full_no_pending" in ids
     assert "slurm_positive_draining_with_pending" in ids
     assert "k8s_multi_cluster_concurrent" in ids
@@ -70,6 +70,8 @@ def test_scenarios_structural_invariants():
         "holdout_k8s_over_provisioned",
         "holdout_k8s_under_provisioned",
         "holdout_k8s_transient_burst",
+        "holdout_k8s_near_threshold",
+        "holdout_k8s_tcc_b_isolated",
         "holdout_slurm_capacity_pressure",
     } <= set(ids)
     assert any(sc["orchestrator"] == "multi" for sc in SCENARIOS)
@@ -77,7 +79,7 @@ def test_scenarios_structural_invariants():
     suites = [scenario_suite(sc) for sc in SCENARIOS]
     assert suites.count("base") == 16
     assert suites.count("extended") == 1
-    assert suites.count("holdout") == 4
+    assert suites.count("holdout") == 6
 
     for sc in SCENARIOS:
         for exp in sc["expected"]:
@@ -401,7 +403,9 @@ def test_run_evaluation_logs_seed_and_shuffles_per_repeat(monkeypatch, tmp_path)
 
     records = [json.loads(line) for line in out_path.read_text(encoding="utf-8").splitlines()]
     assert len(records) == len(holdout_scenarios) * 2
+    assert len(holdout_scenarios) == 6
     assert all(r["seed"] == 123 for r in records)
+    assert all(isinstance(r.get("thresholds_hash"), str) and len(r["thresholds_hash"]) == 64 for r in records)
     r1_order = [r["scenario"] for r in records if r["repeat"] == 1]
     r2_order = [r["scenario"] for r in records if r["repeat"] == 2]
     assert r1_order == [sc["id"] for sc in shuffle_scenarios_for_repeat(holdout_scenarios, 123, 1)]

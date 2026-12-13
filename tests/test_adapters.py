@@ -223,7 +223,16 @@ def test_slurm_adapter_healthy_cluster(monkeypatch):
     assert data["nodes_by_state"] == {"ready": 2, "unavailable": 0, "draining": 0, "unknown": 0}
     assert data["cpu"]["idle"] == 2.0
     assert data["cpu"]["max_node_idle"] == 1.0
+    assert data["cpu"]["max_node_free_cpu_cores"] == 1.0
     assert data["cpu"]["utilization_vs_allocation_ratio"] is None
+    assert data["workloads_by_state"] == {
+        "pending": 2,
+        "running": 0,
+        "succeeded": 0,
+        "failed": 0,
+        "held": 1,
+        "unknown": 0,
+    }
     assert data["pending_reasons"] == {"hold": 1, "wait_part_node_limit": 1, "other": 1}
     assert data["memory"]["capacity"] == 4096 * mb
 
@@ -275,6 +284,9 @@ def test_slurm_adapter_draining_with_pending_excludes_drained_idle(monkeypatch):
     # Must NOT expose compute-2's 2 idle CPUs as available for scheduling
     assert data["cpu"]["idle"] is None
     assert data["cpu"]["max_node_idle"] is None
+    assert data["cpu"]["max_node_free_cpu_cores"] is None
+    assert data["workloads_by_state"]["held"] == 0
+    assert data["workloads_by_state"]["unknown"] == 0
     assert data["window_sustained"]["unavailable_or_draining_nodes_min"] == 1
 
     nodes = adapter.list_nodes(window_s=45)["data"]["nodes"]

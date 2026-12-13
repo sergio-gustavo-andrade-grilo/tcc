@@ -13,8 +13,11 @@ class LLMError(Exception):
     pass
 
 
+_TRANSIENT_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+
+
 def _is_transient_status(status_code: int) -> bool:
-    return status_code == 429 or 500 <= status_code < 600
+    return status_code in _TRANSIENT_STATUS_CODES
 
 
 class LLMClient:

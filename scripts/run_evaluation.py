@@ -10,6 +10,7 @@ from tcc.agent import SYSTEM_PROMPT, run_agent
 from tcc.baseline import run_deterministic
 from tcc.llm import LLMClient
 from tcc.runlog import append_record, new_run_id, reproducibility_metadata
+from tcc.schema import Thresholds, thresholds_hash
 
 SLURM_COMPOSE = [
     "docker",
@@ -43,6 +44,27 @@ def _kubectl_apply(manifest: str, context: str = K8S_CONTEXT) -> None:
         check=True,
         stdout=subprocess.DEVNULL,
     )
+
+
+def _kubectl_delete_pod(name: str, context: str = K8S_CONTEXT) -> None:
+    subprocess.run(
+        ["kubectl", "--context", context, "delete", "pod", name, "--force", "--grace-period=0", "--ignore-not-found"],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def _setup_k8s_transient_burst() -> None:
+    """Create a sustained fill pod plus a short-lived pending pod deleted before window_s completes."""
+    _kubectl_apply(
+        "---\n".join([
+            _k8s_pod("holdout-fill-node", "30", "32Gi", "24", "16Gi", node="kwok-node-1"),
+            _k8s_pod("holdout-transient-pending", "4", "8Gi", "1", "1Gi"),
+        ])
+    )
+    time.sleep(20)
+    _kubectl_delete_pod("holdout-transient-pending")
 
 
 def reset_slurm() -> None:
@@ -517,14 +539,54 @@ SCENARIOS = [
         "cluster": K8S_CLUSTER,
         "category": "transient",
         "window_s": 45,
-        "wait_s": 20,
-        "setup": lambda: _kubectl_apply(
-            "---\n".join([
-                _k8s_pod("holdout-fill-node", "30", "32Gi", "24", "16Gi", node="kwok-node-1"),
-                _k8s_pod("holdout-transient-pending", "4", "8Gi", "1", "1Gi"),
-            ])
-        ),
+        "wait_s": 35,
+        "setup": _setup_k8s_transient_burst,
         "expected": [],
+    },
+    {
+        "id": "holdout_k8s_near_threshold",
+        "orchestrator": "kubernetes",
+        "cluster": K8S_CLUSTER,
+        "category": "positive",
+        "window_s": 30,
+        "wait_s": 55,
+        "setup": lambda: _kubectl_apply(
+            _k8s_pod("holdout-near-thresh", "23040m", "40Gi", "6720m", "10Gi", node="kwok-node-1")
+        ),
+        "expected": [
+            {
+                "cluster": K8S_CLUSTER,
+                "scope": "node",
+                "resource": "kwok-node-1",
+                "classification": "over_provisioned",
+            }
+        ],
+    },
+    {
+        "id": "holdout_k8s_tcc_b_isolated",
+        "orchestrator": "kubernetes",
+        "clusters": [K8S_CLUSTER, K8S_CLUSTER_B],
+        "category": "positive",
+        "window_s": 30,
+        "wait_s": 55,
+        "setup": lambda: (
+            _kubectl_apply(
+                _k8s_pod("holdout-tcc-a-healthy", "16", "32Gi", "10", "16Gi", node="kwok-node-1"),
+                context=K8S_CONTEXT,
+            ),
+            _kubectl_apply(
+                _k8s_pod("holdout-tcc-b-under-prov", "16", "32Gi", "28800m", "16Gi", node="kwok-node-1"),
+                context=K8S_CONTEXT_B,
+            ),
+        ),
+        "expected": [
+            {
+                "cluster": K8S_CLUSTER_B,
+                "scope": "node",
+                "resource": "kwok-node-1",
+                "classification": "under_provisioned",
+            }
+        ],
     },
     {
         "id": "holdout_slurm_capacity_pressure",
@@ -662,6 +724,7 @@ def main() -> None:
     ]
     require_tcc_b = any(K8S_CLUSTER_B in _scenario_clusters(sc) for sc in scenarios)
     llm = LLMClient(temperature=0.0) if "agent" in args.arms else None
+    thresholds = Thresholds()
     run_id = new_run_id()
 
     totals = {
@@ -702,6 +765,7 @@ def main() -> None:
                         repro = reproducibility_metadata(model="deterministic", prompt=None, run_id=run_id)
                         det_base_record = {
                             **repro,
+                            "thresholds_hash": thresholds_hash(thresholds),
                             "seed": args.seed,
                             "repeat": repeat,
                             "arm": "deterministic",
@@ -784,6 +848,7 @@ def main() -> None:
                         base_record = {
                             **repro,
                             **agent_meta,
+                            "thresholds_hash": thresholds_hash(thresholds),
                             "seed": args.seed,
                             "repeat": repeat,
                             "arm": "agent",

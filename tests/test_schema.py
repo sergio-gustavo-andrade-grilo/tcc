@@ -2,7 +2,15 @@ import pytest
 from pydantic import ValidationError
 
 from tcc import tools as tools_mod
-from tcc.schema import ORCHESTRATOR_DIAGNOSES, DiagnosisReport, Finding, envelope
+from tcc.schema import (
+    DEFAULT_THRESHOLDS,
+    ORCHESTRATOR_DIAGNOSES,
+    DiagnosisReport,
+    Finding,
+    Thresholds,
+    envelope,
+    thresholds_hash,
+)
 from tcc.tools import validate_diagnosis
 
 
@@ -188,3 +196,24 @@ def test_envelope_deduplicates_and_sorts_missing_series():
 
     frozen = envelope("tcc-a", 300, {"ok": True}, [], eval_time=1700000123.5)
     assert frozen["as_of"] == "2023-11-14T22:15:23+00:00"
+
+
+def test_finding_has_no_kind_field_and_thresholds_hash_is_deterministic():
+    assert "kind" not in Finding.model_fields
+    assert "kind" not in Finding.model_json_schema()["properties"]
+    finding = Finding(
+        cluster="hpc-1",
+        scope="cluster",
+        resource="hpc-1",
+        classification="capacity_pressure",
+        evidence={"pending_min": 1},
+    )
+    assert "kind" not in finding.model_dump()
+    assert not hasattr(finding, "kind")
+
+    default_h = thresholds_hash()
+    assert len(default_h) == 64
+    assert default_h == thresholds_hash(DEFAULT_THRESHOLDS)
+    assert default_h == thresholds_hash(Thresholds())
+    assert thresholds_hash(Thresholds(pressure_alloc_min=0.90)) != default_h
+    assert thresholds_hash(Thresholds(stranded_alloc_max=0.80)) != default_h

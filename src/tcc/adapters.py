@@ -414,6 +414,7 @@ class SlurmAdapter(ClusterAdapter):
                 "allocated_ratio": cpu_alloc_ratio,
                 "utilization_vs_allocation_ratio": None,
                 "max_node_idle": max_node_idle,
+                "max_node_free_cpu_cores": max_node_idle,
             },
             "memory": {
                 "capacity": mem_cap,
@@ -426,7 +427,8 @@ class SlurmAdapter(ClusterAdapter):
                 WorkloadState.RUNNING.value: jobs_running,
                 WorkloadState.SUCCEEDED.value: jobs_completed,
                 WorkloadState.FAILED.value: jobs_failed,
-                WorkloadState.UNKNOWN.value: jobs_hold,
+                "held": jobs_hold,
+                WorkloadState.UNKNOWN.value: 0,
             },
             "pending_reasons": pending_reasons,
             "window_sustained": {

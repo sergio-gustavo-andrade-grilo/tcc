@@ -112,9 +112,12 @@ def test_system_prompt_formats_thresholds_and_cluster_scope():
     assert "explicitly check every condition and numeric threshold" in SYSTEM_PROMPT
     assert "regardless of `pending_min`" in SYSTEM_PROMPT
     assert "do NOT require pending jobs for `capacity_unavailable`" in SYSTEM_PROMPT
-    custom = build_system_prompt(Thresholds(over_provisioned_alloc_min=0.80, capacity_pressure_alloc_min=0.90))
+    custom = build_system_prompt(
+        Thresholds(over_provisioned_alloc_min=0.80, pressure_alloc_min=0.90, stranded_alloc_max=0.75)
+    )
     assert "0.80" in custom
     assert "0.90" in custom
+    assert "0.75" in custom
 
 
 def test_agent_loop_with_real_tools_and_submit_diagnosis(monkeypatch):
