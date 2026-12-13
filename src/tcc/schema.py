@@ -1,5 +1,7 @@
 """Common vocabulary and structured diagnosis schema shared by adapters, tools and agent."""
-from dataclasses import dataclass
+import hashlib
+import json
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Literal
@@ -14,12 +16,19 @@ class Thresholds:
     over_provisioned_alloc_min: float = 0.70
     over_provisioned_util_max: float = 0.25
     under_provisioned_util_min: float = 0.85
-    capacity_pressure_alloc_min: float = 0.85
-    pending_min: int = 1
-    unavailable_nodes_min: int = 1
+    pressure_alloc_min: float = 0.85
+    stranded_alloc_max: float = 0.85
+    pending_min_count: int = 1
+    unavailable_nodes_min_count: int = 1
 
 
 DEFAULT_THRESHOLDS = Thresholds()
+
+
+def thresholds_hash(thresholds: Thresholds = Thresholds()) -> str:
+    """Return the SHA-256 hex digest of the sorted JSON serialization of Thresholds."""
+    payload = json.dumps(asdict(thresholds), sort_keys=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 class NodeState(str, Enum):
@@ -62,7 +71,6 @@ ORCHESTRATOR_DIAGNOSES: dict[str, list[DiagnosisClassification]] = {
 
 class Finding(BaseModel):
     cluster: str = Field(..., description="Cluster identifier (e.g. 'tcc-a', 'hpc-1').")
-    kind: Literal["anomaly"] = "anomaly"
     scope: Literal["cluster", "node"] = Field(..., description="Whether the finding applies to the whole cluster or a specific node.")
     resource: str = Field(..., description="Target resource name (cluster id when scope='cluster', or node id when scope='node').")
     classification: DiagnosisClassification

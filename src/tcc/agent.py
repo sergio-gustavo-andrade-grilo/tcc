@@ -6,11 +6,11 @@ from pydantic import ValidationError
 
 from tcc.llm import LLMClient, LLMError
 from tcc.runlog import append_record, reproducibility_metadata
-from tcc.schema import DEFAULT_THRESHOLDS, Thresholds
+from tcc.schema import Thresholds
 from tcc.tools import TOOLS, run_tool, validate_diagnosis
 
 
-def build_system_prompt(thresholds: Thresholds = DEFAULT_THRESHOLDS) -> str:
+def build_system_prompt(thresholds: Thresholds = Thresholds()) -> str:
     t = thresholds
     return f"""You are a multi-cluster infrastructure diagnostic agent. If the task specifies particular cluster(s), inspect ONLY those clusters; otherwise, inspect all active clusters returned by `list_clusters`. Submit your final structured diagnosis via `submit_diagnosis`.
 
@@ -22,14 +22,14 @@ Rules:
 5. Classification Criteria:
    - `over_provisioned` (scope="node", Kubernetes only): `cpu_allocated_ratio >= {t.over_provisioned_alloc_min:.2f}` AND `cpu_utilization < {t.over_provisioned_util_max:.2f}`.
    - `under_provisioned` (scope="node", Kubernetes only): `cpu_utilization >= {t.under_provisioned_util_min:.2f}` (or `mem_utilization >= {t.under_provisioned_util_min:.2f}`).
-   - `capacity_pressure` (scope="cluster"): sustained `window_sustained.pending_min >= {t.pending_min}` AND `cpu.allocated_ratio >= {t.capacity_pressure_alloc_min:.2f}` (using `window_sustained.cpu_allocated_ratio_min >= {t.capacity_pressure_alloc_min:.2f}` when present) AND no unavailable or draining nodes (`window_sustained.unavailable_or_draining_nodes_min < {t.unavailable_nodes_min}` when present). Mutually exclusive with `stranded_capacity`.
-   - `stranded_capacity` (scope="cluster"): sustained `window_sustained.pending_min >= {t.pending_min}` ONLY when `cpu.allocated_ratio < {t.capacity_pressure_alloc_min:.2f}` AND `cpu.idle > 0` (known, not null) AND no unavailable or draining nodes (`window_sustained.unavailable_or_draining_nodes_min < {t.unavailable_nodes_min}` when present). In Kubernetes, this occurs when there are pending pods (`workloads_by_state.pending > 0` or `unschedulable_pods > 0`), the cluster has sufficient aggregate free capacity, yet no single ready node has enough contiguous free capacity (`cpu.max_node_free_cpu_cores` / `memory.max_node_free_mem_bytes`) to schedule the workload. Mutually exclusive with `capacity_pressure`: never classify as `stranded_capacity` if `cpu.allocated_ratio >= {t.capacity_pressure_alloc_min:.2f}`, even if `cpu.idle > 0`. Report `cpu.idle` and `cpu.max_node_idle` (plus `max_node_free_cpu_cores` / `max_node_free_mem_bytes` when present) in `evidence` as diagnostic context.
-   - `capacity_unavailable` (scope="cluster", Slurm only): triggers whenever `window_sustained.unavailable_or_draining_nodes_min >= {t.unavailable_nodes_min}` (or `nodes_by_state.unavailable + nodes_by_state.draining >= {t.unavailable_nodes_min}` sustained) regardless of `pending_min` (do NOT require pending jobs for `capacity_unavailable`, even when `pending_min == 0`).
+   - `capacity_pressure` (scope="cluster"): sustained `window_sustained.pending_min >= {t.pending_min_count}` AND `cpu.allocated_ratio >= {t.pressure_alloc_min:.2f}` (using `window_sustained.cpu_allocated_ratio_min >= {t.pressure_alloc_min:.2f}` when present) AND no unavailable or draining nodes (`window_sustained.unavailable_or_draining_nodes_min < {t.unavailable_nodes_min_count}` when present). Mutually exclusive with `stranded_capacity`.
+   - `stranded_capacity` (scope="cluster"): sustained `window_sustained.pending_min >= {t.pending_min_count}` ONLY when `cpu.allocated_ratio < {t.stranded_alloc_max:.2f}` AND `cpu.idle > 0` (known, not null) AND no unavailable or draining nodes (`window_sustained.unavailable_or_draining_nodes_min < {t.unavailable_nodes_min_count}` when present). In Kubernetes, this occurs when there are pending pods (`workloads_by_state.pending > 0` or `unschedulable_pods > 0`), the cluster has sufficient aggregate free capacity, yet no single ready node has enough contiguous free capacity (`cpu.max_node_free_cpu_cores` / `memory.max_node_free_mem_bytes`) to schedule the workload. Mutually exclusive with `capacity_pressure`: never classify as `stranded_capacity` if `cpu.allocated_ratio >= {t.pressure_alloc_min:.2f}`, even if `cpu.idle > 0`. Report `cpu.idle` and `cpu.max_node_idle` (plus `max_node_free_cpu_cores` / `max_node_free_mem_bytes` when present) in `evidence` as diagnostic context.
+   - `capacity_unavailable` (scope="cluster", Slurm only): triggers whenever `window_sustained.unavailable_or_draining_nodes_min >= {t.unavailable_nodes_min_count}` (or `nodes_by_state.unavailable + nodes_by_state.draining >= {t.unavailable_nodes_min_count}` sustained) regardless of `pending_min` (do NOT require pending jobs for `capacity_unavailable`, even when `pending_min == 0`).
 6. Pre-Submission Verification: Before calling `submit_diagnosis`, explicitly check every condition and numeric threshold of all 5 supported anomaly classifications (`over_provisioned`, `under_provisioned`, `capacity_pressure`, `stranded_capacity`, `capacity_unavailable`) against the exact values returned by the tools for each inspected cluster and ready node (e.g., verify both `cpu_utilization >= {t.under_provisioned_util_min:.2f}` OR `mem_utilization >= {t.under_provisioned_util_min:.2f}`, and all compound conditions separating `capacity_pressure`, `stranded_capacity`, and `capacity_unavailable`). Do not omit a finding when its criteria are met, and do not emit one when any required condition fails.
 7. Output: Emit ONLY anomalies in `findings` (or `findings: []` if no anomaly criteria are met). Write `summary` (up to 1500 characters) in clear, direct natural language for an infrastructure engineer explaining: (a) the status of each inspected cluster, (b) detected anomalies and affected resources, and (c) the probable root cause grounded in observed metrics (such as `utilization_vs_allocation_ratio`, `min_node_cpu_allocated`/`max_node_cpu_allocated`), node states, and queue/pending signals (`pending_reasons`, `unschedulable_pods`) — without suggesting remediation actions. When a cluster is healthy, describe its state plainly without listing internal classification names (such as `over_provisioned` or `stranded_capacity`), and never report missing effective-usage series in Slurm as a problem or anomaly (Slurm exposes resource allocation rather than effective usage). Finish by calling `submit_diagnosis`."""
 
 
-SYSTEM_PROMPT = build_system_prompt(DEFAULT_THRESHOLDS)
+SYSTEM_PROMPT = build_system_prompt(Thresholds())
 DEFAULT_TASK = "Inspect every cluster and submit the structured diagnosis."
 
 
@@ -88,9 +88,9 @@ def run_agent(
     tools=TOOLS,
     run=run_tool,
     max_steps: int = 8,
-    thresholds: Thresholds = DEFAULT_THRESHOLDS,
+    thresholds: Thresholds = Thresholds(),
 ) -> dict:
-    system_prompt = SYSTEM_PROMPT if thresholds == DEFAULT_THRESHOLDS else build_system_prompt(thresholds)
+    system_prompt = SYSTEM_PROMPT if thresholds == Thresholds() else build_system_prompt(thresholds)
     messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": task}]
     trace: list[dict] = []
     stats_list: list[dict] = []

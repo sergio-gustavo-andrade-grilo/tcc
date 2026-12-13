@@ -3,13 +3,13 @@
 Serves as the non-LLM baseline arm in the evaluation harness.
 """
 from tcc.adapters import discover_clusters, get_adapter
-from tcc.schema import DEFAULT_THRESHOLDS, DiagnosisReport, Finding, Thresholds
+from tcc.schema import DiagnosisReport, Finding, Thresholds
 
 
 def analyze_cluster(
     cluster: str,
     window_s: int = 300,
-    thresholds: Thresholds = DEFAULT_THRESHOLDS,
+    thresholds: Thresholds = Thresholds(),
 ) -> list[Finding]:
     adapter = get_adapter(cluster)
     env = adapter.overview(window_s=window_s)
@@ -70,7 +70,7 @@ def analyze_cluster(
     unavail_min = sustained.get("unavailable_or_draining_nodes_min")
     if unavail_min is None:
         unavail_min = 0
-    if "capacity_unavailable" in supported and unavail_min >= thresholds.unavailable_nodes_min:
+    if "capacity_unavailable" in supported and unavail_min >= thresholds.unavailable_nodes_min_count:
         findings.append(
             Finding(
                 cluster=cluster,
@@ -97,8 +97,8 @@ def analyze_cluster(
         else alloc_ratio
     )
 
-    if pending_min >= thresholds.pending_min and unavail_min < thresholds.unavailable_nodes_min:
-        if "capacity_pressure" in supported and alloc_min >= thresholds.capacity_pressure_alloc_min:
+    if pending_min >= thresholds.pending_min_count and unavail_min < thresholds.unavailable_nodes_min_count:
+        if "capacity_pressure" in supported and alloc_min >= thresholds.pressure_alloc_min:
             findings.append(
                 Finding(
                     cluster=cluster,
@@ -112,7 +112,7 @@ def analyze_cluster(
                     },
                 )
             )
-        elif "stranded_capacity" in supported and alloc_ratio < thresholds.capacity_pressure_alloc_min:
+        elif "stranded_capacity" in supported and alloc_ratio < thresholds.stranded_alloc_max:
             idle_total = data["cpu"].get("idle")
             max_idle = data["cpu"].get("max_node_idle")
             if idle_total is not None and idle_total > 0:
@@ -134,18 +134,26 @@ def analyze_cluster(
     return findings
 
 
+def _format_summary(findings: list[Finding]) -> str:
+    """Format a deterministic template summary from detected findings."""
+    if not findings:
+        return "All inspected clusters operate within normal thresholds."
+    parts = []
+    for finding in findings:
+        evidence = ", ".join(f"{key}={value}" for key, value in finding.evidence.items())
+        detail = f" ({evidence})" if evidence else ""
+        parts.append(f"{finding.classification} on {finding.cluster}/{finding.resource}{detail}")
+    summary = "Detected anomalies: " + "; ".join(parts) + "."
+    return summary if len(summary) <= 1500 else summary[:1497] + "..."
+
+
 def run_deterministic(
     clusters: list[str] | None = None,
     window_s: int = 300,
-    thresholds: Thresholds = DEFAULT_THRESHOLDS,
+    thresholds: Thresholds = Thresholds(),
 ) -> DiagnosisReport:
     target_clusters = clusters or [c["id"] for c in discover_clusters()]
     all_findings: list[Finding] = []
     for cid in target_clusters:
         all_findings.extend(analyze_cluster(cid, window_s=window_s, thresholds=thresholds))
-    summary = (
-        f"Detected {len(all_findings)} anomalies across {len(target_clusters)} cluster(s)."
-        if all_findings
-        else f"No sustained anomalies detected across {len(target_clusters)} cluster(s)."
-    )
-    return DiagnosisReport(findings=all_findings, summary=summary)
+    return DiagnosisReport(findings=all_findings, summary=_format_summary(all_findings))
