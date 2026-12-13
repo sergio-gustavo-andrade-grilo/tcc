@@ -120,7 +120,7 @@ def find_ungrounded_numbers(
 
 
 def check_numeric_grounding(record: dict) -> dict[str, Any]:
-    """Verify recursively whether numbers in summary and evidence appear in trace tool outputs."""
+    """Verify recursively whether numbers in summaries, explanations, observations, and evidence appear in trace tool outputs."""
     trace = record.get("trace") or []
     tool_steps = [s for s in trace if s.get("tool") != "submit_diagnosis"]
     if not tool_steps:
@@ -128,30 +128,59 @@ def check_numeric_grounding(record: dict) -> dict[str, Any]:
 
     tool_nums = extract_tool_numbers(trace)
 
-    summary = record.get("summary") or record.get("cross_cluster_summary")
+    summary = record.get("summary")
+    cross_cluster_summary = record.get("cross_cluster_summary")
     findings = record.get("predictions")
-    if summary is None or findings is None:
-        accepted = [
-            s for s in trace
-            if s.get("tool") == "submit_diagnosis" and s.get("result") == "accepted" and isinstance(s.get("arguments"), dict)
-        ]
-        if accepted:
-            args = accepted[-1]["arguments"]
-            if summary is None:
-                summary = args.get("summary") or args.get("cross_cluster_summary")
-            if findings is None:
-                findings = args.get("findings")
+    observations = record.get("observations")
+
+    accepted = [
+        s for s in trace
+        if s.get("tool") == "submit_diagnosis" and s.get("result") == "accepted" and isinstance(s.get("arguments"), dict)
+    ]
+    if accepted:
+        args = accepted[-1]["arguments"]
+        if summary is None:
+            summary = args.get("summary")
+        if cross_cluster_summary is None:
+            cross_cluster_summary = args.get("cross_cluster_summary")
+        if findings is None:
+            findings = args.get("findings")
+        if observations is None:
+            observations = args.get("observations")
+
+    summary_texts: list[str] = []
+    for text in (summary, cross_cluster_summary):
+        if isinstance(text, str) and text and text not in summary_texts:
+            summary_texts.append(text)
 
     reported: list[tuple[float, bool, int | None]] = []
-    if summary:
+    for text in summary_texts:
         reported.extend(
             (val, is_pct, decimals)
-            for val, is_pct, decimals in extract_numbers_with_precision(summary)
+            for val, is_pct, decimals in extract_numbers_with_precision(text)
             if not is_trivial_small_int(val, is_pct)
         )
     for finding in findings or []:
-        if isinstance(finding, dict) and "evidence" in finding:
+        if not isinstance(finding, dict):
+            continue
+        if "evidence" in finding:
             reported.extend(extract_numbers_with_precision(finding["evidence"]))
+        explanation = finding.get("explanation")
+        if isinstance(explanation, str) and explanation:
+            reported.extend(
+                (val, is_pct, decimals)
+                for val, is_pct, decimals in extract_numbers_with_precision(explanation)
+                if not is_trivial_small_int(val, is_pct)
+            )
+    for obs in observations or []:
+        if isinstance(obs, dict):
+            obs_text = obs.get("text")
+            if isinstance(obs_text, str) and obs_text:
+                reported.extend(
+                    (val, is_pct, decimals)
+                    for val, is_pct, decimals in extract_numbers_with_precision(obs_text)
+                    if not is_trivial_small_int(val, is_pct)
+                )
 
     grounded = 0
     ungrounded: list[float] = []

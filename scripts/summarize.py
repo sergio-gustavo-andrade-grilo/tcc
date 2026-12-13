@@ -17,7 +17,7 @@ CLASSIFICATIONS = (
 )
 SCOPES = ("cluster", "node")
 EXTENDED_SCENARIO_IDS = {"k8s_multi_cluster_concurrent"}
-SUBSETS = ("base", "extended", "holdout")
+SUBSETS = ("base", "extended", "holdout", "investigation")
 
 
 def wilson_ci(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
@@ -153,12 +153,78 @@ def breakdown_by_finding_field(
 
 
 def scenario_subset(scenario_id: str) -> str:
-    """Classify a scenario identifier into 'base', 'extended', or 'holdout'."""
+    """Classify a scenario identifier into 'base', 'extended', 'holdout', or 'investigation'."""
+    if scenario_id.startswith("inv_"):
+        return "investigation"
     if scenario_id.startswith("holdout_"):
         return "holdout"
     if scenario_id in EXTENDED_SCENARIO_IDS:
         return "extended"
     return "base"
+
+
+def summarize_investigation_metrics(rows: list[dict]) -> dict:
+    """Aggregate expected_facts, expected_observations, override, recommendations, and grounding metrics."""
+    valid = [r for r in rows if r.get("status") == "ok"]
+    summary = summarize_group(rows)
+
+    facts_matched = sum(r.get("expected_facts_matched") or 0 for r in valid if r.get("expected_facts_total"))
+    facts_total = sum(r.get("expected_facts_total") or 0 for r in valid if r.get("expected_facts_total"))
+    obs_matched = sum(r.get("expected_obs_matched") or 0 for r in valid if r.get("expected_obs_total"))
+    obs_total = sum(r.get("expected_obs_total") or 0 for r in valid if r.get("expected_obs_total"))
+
+    has_override = any(
+        "rule_check_candidates" in r or r.get("override_discarded") is not None
+        for r in valid
+    )
+    cand_total = sum(
+        len(r.get("rule_check_candidates") or [])
+        for r in valid
+        if "rule_check_candidates" in r
+    )
+    ov_discarded = sum(
+        r.get("override_discarded") or 0
+        for r in valid
+        if r.get("override_discarded") is not None
+    )
+    ov_added = sum(
+        r.get("override_added") or 0
+        for r in valid
+        if r.get("override_added") is not None
+    )
+
+    has_recs = any(r.get("recommendations_count") is not None for r in valid)
+    recs_total = sum(
+        r.get("recommendations_count") or 0
+        for r in valid
+        if r.get("recommendations_count") is not None
+    )
+
+    if not has_override:
+        override_str = "N/A"
+    elif cand_total > 0:
+        override_str = (
+            f"disc={ov_discarded}/{cand_total} ({ov_discarded / cand_total * 100:.1f}%), "
+            f"add={ov_added}/{cand_total} ({ov_added / cand_total * 100:.1f}%)"
+        )
+    else:
+        override_str = f"disc={ov_discarded}/0, add={ov_added}/0"
+
+    return {
+        "facts_matched": facts_matched,
+        "facts_total": facts_total,
+        "facts": f"{facts_matched}/{facts_total} ({facts_matched / facts_total * 100:.1f}%)" if facts_total > 0 else "N/A",
+        "obs_matched": obs_matched,
+        "obs_total": obs_total,
+        "obs": f"{obs_matched}/{obs_total} ({obs_matched / obs_total * 100:.1f}%)" if obs_total > 0 else "N/A",
+        "candidates_total": cand_total if has_override else None,
+        "override_discarded": ov_discarded if has_override else None,
+        "override_added": ov_added if has_override else None,
+        "override": override_str,
+        "recommendations_count": recs_total if has_recs else None,
+        "recs": str(recs_total) if has_recs else "N/A",
+        "grounding": summary["grounding"],
+    }
 
 
 def breakdown_by_subset(rows: list[dict]) -> list[dict]:
@@ -280,6 +346,18 @@ def main() -> None:
             f"{b['arm']:<14} {b['subset']:<12} {b['exact']}/{b['valid']:<7} {b['acc']:<8} "
             f"{b['wilson']:<17} {b['tp']}/{b['fp']}/{b['fn']:<7} "
             f"{b['p']:<6} {b['r']:<6} {b['f1']:<6} {b['lat']}"
+        )
+
+    print("\n" + "=" * 116)
+    print("7. INVESTIGATION, OVERRIDE & EXPLANATION METRICS")
+    print("=" * 116)
+    print(f"{'Arm':<14} {'Facts':<18} {'Observations':<18} {'Override (disc / add)':<40} {'Recs':<8} {'Ground'}")
+    print("-" * 116)
+    for arm in arms:
+        inv = summarize_investigation_metrics([r for r in rows if r["arm"] == arm])
+        print(
+            f"{arm:<14} {inv['facts']:<18} {inv['obs']:<18} "
+            f"{inv['override']:<40} {inv['recs']:<8} {inv['grounding']}"
         )
 
 

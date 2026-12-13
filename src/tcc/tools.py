@@ -7,7 +7,13 @@ import re
 from typing import Any
 
 from tcc import baseline
-from tcc.adapters import SORT_KEYS, discover_clusters, get_adapter
+from tcc.adapters import (
+    K8S_HISTORY_METRICS,
+    SLURM_HISTORY_METRICS,
+    SORT_KEYS,
+    discover_clusters,
+    get_adapter,
+)
 from tcc.grounding import find_ungrounded_numbers
 from tcc.prometheus import PrometheusError, get_eval_time
 from tcc.schema import (
@@ -20,10 +26,16 @@ from tcc.schema import (
 
 _CLUSTER = {"type": "string", "description": "Cluster id, as returned by list_clusters."}
 _WINDOW = {"type": "integer", "description": "Evaluation window in seconds.", "default": 300}
-_RECOMMENDATION_RE = re.compile(
+RECOMMENDATION_RE = re.compile(
     r"\b(recommend\w*|advise\w*|suggest\w*|should\s+(?:increase|decrease|reduce|scale|add|remove|drain|uncordon|restart|adjust|allocate|consider)|deveria\w*|recomend\w*|sugir\w*)\b",
     re.IGNORECASE,
 )
+_RECOMMENDATION_RE = RECOMMENDATION_RE
+
+
+def count_recommendations(texts: list[str]) -> int:
+    """Count prescriptive recommendation matches across submitted diagnostic texts."""
+    return sum(len(RECOMMENDATION_RE.findall(t)) for t in texts if t)
 
 TOOLS = [
     {
@@ -67,6 +79,56 @@ TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "list_pending_workloads",
+            "description": (
+                "Inspect pending or blocked workloads for one cluster. In Kubernetes, lists Pending or "
+                "error-Waiting pods (name, namespace, phase, reason such as Unschedulable/CrashLoopBackOff/"
+                "ImagePullBackOff, and CPU/memory requests). In Slurm, returns job counts by state, "
+                "pending reasons, and per-job CPU bounds when available."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "cluster": _CLUSTER,
+                    "limit": {"type": "integer", "default": 20},
+                    "window_s": _WINDOW,
+                },
+                "required": ["cluster"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_metric_history",
+            "description": (
+                "Query Prometheus range history (step=15s) over window_s for a cluster or node, "
+                "returning min, max, mean, last, and samples. "
+                f"Kubernetes metrics: {list(K8S_HISTORY_METRICS)}. "
+                f"Slurm metrics: {list(SLURM_HISTORY_METRICS)}."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "cluster": _CLUSTER,
+                    "metric": {
+                        "type": "string",
+                        "enum": sorted(set(K8S_HISTORY_METRICS) | set(SLURM_HISTORY_METRICS)),
+                        "description": "Metric identifier supported by the cluster's orchestrator.",
+                    },
+                    "window_s": _WINDOW,
+                    "node": {
+                        "type": "string",
+                        "description": "Optional node id to filter node-scoped metrics.",
+                    },
+                },
+                "required": ["cluster", "metric"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "run_rule_checks",
             "description": (
                 "Run deterministic threshold checks for every supported classification on one cluster "
@@ -101,6 +163,19 @@ def _overview(cluster: str, window_s: int = 300) -> dict:
 def _list_nodes(cluster: str, state: str | None = None, sort_by: str = "cpu_allocated_ratio",
                 limit: int = 20, window_s: int = 300) -> dict:
     return get_adapter(cluster).list_nodes(state, sort_by, limit, window_s)
+
+
+def _list_pending_workloads(cluster: str, limit: int = 20, window_s: int = 300) -> dict:
+    return get_adapter(cluster).list_pending_workloads(limit=limit, window_s=window_s)
+
+
+def _get_metric_history(
+    cluster: str,
+    metric: str,
+    window_s: int = 300,
+    node: str | None = None,
+) -> dict:
+    return get_adapter(cluster).get_metric_history(metric=metric, window_s=window_s, node=node)
 
 
 def _rule_check_values(
@@ -316,6 +391,8 @@ _DISPATCH = {
     "list_clusters": _list_clusters,
     "get_cluster_overview": _overview,
     "list_nodes": _list_nodes,
+    "list_pending_workloads": _list_pending_workloads,
+    "get_metric_history": _get_metric_history,
     "run_rule_checks": run_rule_checks,
 }
 

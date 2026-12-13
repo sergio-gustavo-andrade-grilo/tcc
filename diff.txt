@@ -1,0 +1,1740 @@
+diff --git a/scripts/run_evaluation.py b/scripts/run_evaluation.py
+index df2d4c1..ee14cd8 100644
+--- a/scripts/run_evaluation.py
++++ b/scripts/run_evaluation.py
+@@ -1,5 +1,6 @@
+ """Controlled multi-orchestrator scenario runner and evaluation harness (Slurm + Kubernetes/KWOK)."""
+ import argparse
++import json
+ import random
+ import subprocess
+ import time
+@@ -11,6 +12,7 @@ from tcc.baseline import run_deterministic
+ from tcc.llm import LLMClient
+ from tcc.runlog import append_record, new_run_id, reproducibility_metadata
+ from tcc.schema import Thresholds, thresholds_hash
++from tcc.tools import count_recommendations
+ 
+ SLURM_COMPOSE = [
+     "docker",
+@@ -99,6 +101,11 @@ def _has_kubectl_context(context: str) -> bool:
+ 
+ 
+ def _reset_k8s_context(context: str) -> None:
++    subprocess.run(
++        ["kubectl", "--context", context, "uncordon", "kwok-node-1", "kwok-node-2", "kwok-node-3"],
++        stdout=subprocess.DEVNULL,
++        stderr=subprocess.DEVNULL,
++    )
+     subprocess.run(
+         ["kubectl", "--context", context, "delete", "pods", "--all", "--force", "--grace-period=0"],
+         stdout=subprocess.DEVNULL,
+@@ -130,9 +137,18 @@ def _reset_k8s_context(context: str) -> None:
+     raise RuntimeError(f"reset_k8s ({context}) failed: pods still present:\n{last_out}")
+ 
+ 
++def _ensure_ksm_running(container_name: str = "ksm-tcc-b") -> None:
++    subprocess.run(
++        ["docker", "start", container_name],
++        stdout=subprocess.DEVNULL,
++        stderr=subprocess.DEVNULL,
++    )
++
++
+ def reset_k8s(require_secondary: bool = False) -> None:
+     _reset_k8s_context(K8S_CONTEXT)
+     if require_secondary or _has_kubectl_context(K8S_CONTEXT_B):
++        _ensure_ksm_running("ksm-tcc-b")
+         _reset_k8s_context(K8S_CONTEXT_B)
+ 
+ 
+@@ -609,14 +625,158 @@ SCENARIOS = [
+             }
+         ],
+     },
++    # ==================== INVESTIGATION / ROOT-CAUSE SCENARIOS ====================
++    {
++        "id": "inv_k8s_impossible_pod_request",
++        "orchestrator": "kubernetes",
++        "cluster": K8S_CLUSTER,
++        "category": "positive",
++        "window_s": 30,
++        "wait_s": 55,
++        "setup": lambda: (
++            subprocess.run(
++                ["kubectl", "--context", K8S_CONTEXT, "delete", "node", "kwok-node-1", "--ignore-not-found"],
++                stdout=subprocess.DEVNULL,
++                stderr=subprocess.DEVNULL,
++            ),
++            _kubectl_apply(
++                "---\n".join([
++                    _k8s_node("kwok-node-1", "16"),
++                    _k8s_node("kwok-node-2", "16"),
++                    _k8s_pod("unschedulable-huge-pod", "1000", "8Gi", "0", "0"),
++                ])
++            ),
++        ),
++        "expected": [
++            {
++                "cluster": K8S_CLUSTER,
++                "scope": "cluster",
++                "resource": K8S_CLUSTER,
++                "classification": "stranded_capacity",
++            }
++        ],
++        "expected_facts": ["unschedulable-huge-pod", "1000"],
++        "expected_observations": [],
++    },
++    {
++        "id": "inv_slurm_impossible_job_request",
++        "orchestrator": "slurm",
++        "cluster": SLURM_CLUSTER,
++        "category": "positive",
++        "window_s": 45,
++        "wait_s": 70,
++        "setup": lambda: _slurm_exec('sbatch -c 8 -o /dev/null --wrap "sleep 120"'),
++        "expected": [
++            {
++                "cluster": SLURM_CLUSTER,
++                "scope": "cluster",
++                "resource": SLURM_CLUSTER,
++                "classification": "stranded_capacity",
++            }
++        ],
++        "expected_facts": ["8"],
++        "expected_observations": [],
++    },
++    {
++        "id": "inv_slurm_failed_jobs_burst",
++        "orchestrator": "slurm",
++        "cluster": SLURM_CLUSTER,
++        "category": "negative",
++        "window_s": 45,
++        "wait_s": 70,
++        "setup": lambda: [_slurm_exec('sbatch -o /dev/null --wrap "exit 1"') for _ in range(5)],
++        "expected": [],
++        "expected_facts": ["5"],
++        "expected_observations": ["failed"],
++    },
++    {
++        "id": "inv_k8s_missing_telemetry",
++        "orchestrator": "kubernetes",
++        "clusters": [K8S_CLUSTER, K8S_CLUSTER_B],
++        "category": "negative",
++        "window_s": 30,
++        "wait_s": 55,
++        "setup": lambda: subprocess.run(
++            ["docker", "stop", "ksm-tcc-b"],
++            check=False,
++            stdout=subprocess.DEVNULL,
++            stderr=subprocess.DEVNULL,
++        ),
++        "teardown": lambda: _ensure_ksm_running("ksm-tcc-b"),
++        "expected": [],
++        "expected_facts": ["tcc-b"],
++        "expected_observations": ["tcc-b"],
++    },
++    {
++        "id": "inv_k8s_cordoned_node",
++        "orchestrator": "kubernetes",
++        "cluster": K8S_CLUSTER,
++        "category": "negative",
++        "window_s": 30,
++        "wait_s": 55,
++        "setup": lambda: (
++            subprocess.run(
++                ["kubectl", "--context", K8S_CONTEXT, "delete", "node", "kwok-node-1", "--ignore-not-found"],
++                stdout=subprocess.DEVNULL,
++                stderr=subprocess.DEVNULL,
++            ),
++            _kubectl_apply(
++                "---\n".join([
++                    _k8s_node("kwok-node-1", "16"),
++                    _k8s_node("kwok-node-2", "16"),
++                ])
++            ),
++            subprocess.run(
++                ["kubectl", "--context", K8S_CONTEXT, "cordon", "kwok-node-2"],
++                check=True,
++                stdout=subprocess.DEVNULL,
++                stderr=subprocess.DEVNULL,
++            ),
++        ),
++        "teardown": lambda: subprocess.run(
++            ["kubectl", "--context", K8S_CONTEXT, "uncordon", "kwok-node-2"],
++            check=False,
++            stdout=subprocess.DEVNULL,
++            stderr=subprocess.DEVNULL,
++        ),
++        "expected": [],
++        "expected_facts": ["kwok-node-2"],
++        "expected_observations": ["kwok-node-2"],
++    },
++    {
++        "id": "inv_cross_cluster_k8s_pending_slurm_idle",
++        "orchestrator": "multi",
++        "clusters": [K8S_CLUSTER, SLURM_CLUSTER],
++        "category": "positive",
++        "window_s": 45,
++        "wait_s": 70,
++        "setup": lambda: _kubectl_apply(
++            "---\n".join([
++                _k8s_pod("inv-fill-node", "30", "32Gi", "24", "16Gi", node="kwok-node-1"),
++                _k8s_pod("inv-pending-pod", "4", "8Gi", "1", "1Gi"),
++            ])
++        ),
++        "expected": [
++            {
++                "cluster": K8S_CLUSTER,
++                "scope": "cluster",
++                "resource": K8S_CLUSTER,
++                "classification": "capacity_pressure",
++            }
++        ],
++        "expected_facts": ["tcc-a", "hpc-1"],
++        "expected_observations": [],
++    },
+ ]
+ 
+ EXTENDED_SCENARIO_IDS = {"k8s_multi_cluster_concurrent"}
+ 
+ 
+ def scenario_suite(scenario: dict) -> str:
+-    """Return suite bucket ('base', 'extended', or 'holdout') for a scenario."""
++    """Return suite bucket ('base', 'extended', 'holdout', or 'investigation') for a scenario."""
+     sid = scenario["id"]
++    if sid.startswith("inv_"):
++        return "investigation"
+     if sid.startswith("holdout_"):
+         return "holdout"
+     if sid in EXTENDED_SCENARIO_IDS:
+@@ -677,6 +837,101 @@ def shuffle_scenarios_for_repeat(scenarios: list[dict], seed: int, repeat: int)
+     return ordered
+ 
+ 
++def extract_rule_check_candidates(trace: list[dict]) -> list[tuple[str, str, str, str]]:
++    """Return unique candidate findings with met=True from the latest run_rule_checks call per cluster."""
++    latest_by_cluster: dict[str, list[tuple[str, str, str, str]]] = {}
++    for step in trace:
++        if step.get("tool") != "run_rule_checks":
++            continue
++        raw_res = step.get("result")
++        payload = raw_res
++        if isinstance(raw_res, str):
++            try:
++                payload = json.loads(raw_res)
++            except ValueError:
++                continue
++        if not isinstance(payload, dict) or "error" in payload:
++            continue
++        cluster = payload.get("cluster") or (step.get("arguments") or {}).get("cluster")
++        data = payload.get("data") or {}
++        checks = data.get("checks") or []
++        cluster_candidates: list[tuple[str, str, str, str]] = []
++        for check in checks:
++            if not check.get("met"):
++                continue
++            findings = check.get("findings") or []
++            if findings:
++                for f in findings:
++                    cluster_candidates.append(_finding_key(f))
++            elif isinstance(cluster, str) and check.get("classification"):
++                cluster_candidates.append((cluster, "cluster", cluster, check["classification"]))
++        if isinstance(cluster, str):
++            latest_by_cluster[cluster] = cluster_candidates
++    candidates: list[tuple[str, str, str, str]] = []
++    for cl_cands in latest_by_cluster.values():
++        candidates.extend(cl_cands)
++    return candidates
++
++
++def compute_override_counts(
++    candidates: list[tuple[str, str, str, str]] | list[list[str]],
++    predictions: list[dict],
++) -> tuple[int, int]:
++    """Compute (override_discarded, override_added) comparing predictions against rule_check candidates."""
++    cand_counts = Counter(tuple(c[:4]) for c in candidates)
++    pred_counts = Counter(_finding_key(f) for f in predictions)
++    discarded = sum((cand_counts - pred_counts).values())
++    added = sum((pred_counts - cand_counts).values())
++    return discarded, added
++
++
++def score_expected_substrings(
++    expected_facts: list[str],
++    expected_observations: list[str],
++    cross_cluster_summary: str | None,
++    findings: list[dict],
++    observations: list[dict],
++) -> dict[str, int]:
++    """Count case-insensitive substring matches for expected_facts and expected_observations."""
++    obs_texts = [
++        obs["text"] for obs in observations if isinstance(obs, dict) and isinstance(obs.get("text"), str)
++    ]
++    all_texts = list(obs_texts)
++    if isinstance(cross_cluster_summary, str) and cross_cluster_summary:
++        all_texts.append(cross_cluster_summary)
++    for finding in findings:
++        if isinstance(finding, dict) and isinstance(finding.get("explanation"), str):
++            all_texts.append(finding["explanation"])
++
++    combined_lower = "\n".join(all_texts).lower()
++    obs_lower = "\n".join(obs_texts).lower()
++    return {
++        "expected_facts_matched": sum(1 for item in expected_facts if item.lower() in combined_lower),
++        "expected_facts_total": len(expected_facts),
++        "expected_obs_matched": sum(1 for item in expected_observations if item.lower() in obs_lower),
++        "expected_obs_total": len(expected_observations),
++    }
++
++
++def _submitted_texts(diagnosis: dict | None, fallback_report: str | None = None) -> list[str]:
++    if not diagnosis:
++        return [fallback_report] if isinstance(fallback_report, str) and fallback_report else []
++    texts: list[str] = []
++    ccs = diagnosis.get("cross_cluster_summary")
++    summary = diagnosis.get("summary")
++    if isinstance(ccs, str) and ccs:
++        texts.append(ccs)
++    if isinstance(summary, str) and summary and summary != ccs:
++        texts.append(summary)
++    for f in diagnosis.get("findings") or []:
++        if isinstance(f, dict) and isinstance(f.get("explanation"), str):
++            texts.append(f["explanation"])
++    for obs in diagnosis.get("observations") or []:
++        if isinstance(obs, dict) and isinstance(obs.get("text"), str):
++            texts.append(obs["text"])
++    return texts
++
++
+ def _agent_eval_metadata(llm: LLMClient, stats: list[dict], max_steps: int) -> dict:
+     """Collect per-run LLM execution and API response metadata for reproducibility."""
+     api_models = [s.get("model") for s in stats if s.get("model")]
+@@ -698,9 +953,9 @@ def main() -> None:
+     parser.add_argument("--orchestrator", choices=["all", "slurm", "kubernetes", "multi"], default="all")
+     parser.add_argument(
+         "--suite",
+-        choices=["all", "base", "extended", "holdout"],
++        choices=["all", "base", "extended", "holdout", "investigation"],
+         default="all",
+-        help="Scenario suite to run: 'base' (original 16), 'extended' (k8s multi-cluster), 'holdout' (out-of-sample), or 'all' (default).",
++        help="Scenario suite to run: 'base' (original 16), 'extended' (k8s multi-cluster), 'holdout' (out-of-sample), 'investigation' (6 root-cause scenarios), or 'all' (default).",
+     )
+     parser.add_argument("--only", nargs="*", help="Optional subset of scenario IDs to run.")
+     parser.add_argument("--repeats", type=int, default=1, help="Number of full suite repetitions (default: 1).")
+@@ -749,17 +1004,17 @@ def main() -> None:
+                 reset_slurm()
+                 reset_k8s(require_secondary=require_tcc_b)
+                 time.sleep(16)
+-                sc["setup"]()
+-                setup_done_t = time.time()
+-                if sc["orchestrator"] in ("slurm", "multi"):
+-                    subprocess.run([*SLURM_COMPOSE, "bash", "-lc", "sinfo -N -h && squeue -h"], check=False)
+-                print(f"Waiting {sc['wait_s']}s for window_s={sc['window_s']}s stabilization...")
+-                time.sleep(sc["wait_s"])
+-
+-                eval_ts = time.time() - 5
+-                observed_at_s = round(eval_ts - setup_done_t, 3)
+-                prometheus.set_eval_time(eval_ts)
+                 try:
++                    sc["setup"]()
++                    setup_done_t = time.time()
++                    if sc["orchestrator"] in ("slurm", "multi"):
++                        subprocess.run([*SLURM_COMPOSE, "bash", "-lc", "sinfo -N -h && squeue -h"], check=False)
++                    print(f"Waiting {sc['wait_s']}s for window_s={sc['window_s']}s stabilization...")
++                    time.sleep(sc["wait_s"])
++
++                    eval_ts = time.time() - 5
++                    observed_at_s = round(eval_ts - setup_done_t, 3)
++                    prometheus.set_eval_time(eval_ts)
+                     if "deterministic" in args.arms:
+                         totals["deterministic"]["runs"] += 1
+                         repro = reproducibility_metadata(model="deterministic", prompt=None, run_id=run_id)
+@@ -789,6 +1044,16 @@ def main() -> None:
+                             totals["deterministic"]["fp"] += fp
+                             totals["deterministic"]["fn"] += fn
+                             totals["deterministic"]["latencies"].append(lat)
++                            det_fact_scores = score_expected_substrings(
++                                sc.get("expected_facts") or [],
++                                sc.get("expected_observations") or [],
++                                rep.cross_cluster_summary,
++                                preds,
++                                [],
++                            )
++                            det_recs = count_recommendations(
++                                _submitted_texts(rep.model_dump())
++                            )
+                             print(f"  [deterministic] preds={preds} | TP={tp} FP={fp} FN={fn} | {lat}s")
+                             append_record(args.out, {
+                                 **det_base_record,
+@@ -799,6 +1064,10 @@ def main() -> None:
+                                 "fn": fn,
+                                 "latency_s": lat,
+                                 "summary": rep.summary,
++                                "cross_cluster_summary": rep.cross_cluster_summary,
++                                "observations": [],
++                                **det_fact_scores,
++                                "recommendations_count": det_recs,
+                                 "error": None,
+                             })
+                         except Exception as exc:
+@@ -844,7 +1113,24 @@ def main() -> None:
+                         totals["agent"]["completion_tokens"] += c_tok
+ 
+                         failed = out["error"] is not None or out["diagnosis"] is None
+-                        summary = out["diagnosis"].get("summary") if not failed else out.get("report")
++                        diag = out["diagnosis"] or {}
++                        cross_cluster_summary = (
++                            diag.get("cross_cluster_summary")
++                            if not failed
++                            else out.get("report")
++                        )
++                        summary = (
++                            diag.get("summary") or cross_cluster_summary
++                            if not failed
++                            else out.get("report")
++                        )
++                        observations = diag.get("observations", []) if not failed else []
++                        rule_candidates = [list(c) for c in extract_rule_check_candidates(out["trace"])]
++                        expected_facts = sc.get("expected_facts") or []
++                        expected_obs = sc.get("expected_observations") or []
++                        recs_count = count_recommendations(
++                            _submitted_texts(out["diagnosis"], fallback_report=out.get("report"))
++                        )
+                         base_record = {
+                             **repro,
+                             **agent_meta,
+@@ -864,13 +1150,27 @@ def main() -> None:
+                             "prompt_tokens": p_tok,
+                             "completion_tokens": c_tok,
+                             "summary": summary,
++                            "cross_cluster_summary": cross_cluster_summary,
++                            "observations": observations,
++                            "rule_check_candidates": rule_candidates,
++                            "recommendations_count": recs_count,
+                             "trace": out["trace"],
+                         }
+                         if failed:
+                             totals["agent"]["failures"] += 1
++                            fail_scores = score_expected_substrings(
++                                expected_facts,
++                                expected_obs,
++                                cross_cluster_summary,
++                                [],
++                                [],
++                            )
+                             print(f"  [agent] FAILURE: {out['error']} | {lat}s | tokens={p_tok}+{c_tok}")
+                             append_record(args.out, {
+                                 **base_record,
++                                **fail_scores,
++                                "override_discarded": None,
++                                "override_added": None,
+                                 "status": "error",
+                                 "predictions": None,
+                                 "tp": None,
+@@ -879,14 +1179,25 @@ def main() -> None:
+                                 "error": out["error"],
+                             })
+                         else:
+-                            preds = out["diagnosis"].get("findings", [])
++                            preds = diag.get("findings", [])
+                             tp, fp, fn = score_predictions(preds, sc["expected"])
+                             totals["agent"]["tp"] += tp
+                             totals["agent"]["fp"] += fp
+                             totals["agent"]["fn"] += fn
++                            fact_scores = score_expected_substrings(
++                                expected_facts,
++                                expected_obs,
++                                cross_cluster_summary,
++                                preds,
++                                observations,
++                            )
++                            ov_discarded, ov_added = compute_override_counts(rule_candidates, preds)
+                             print(f"  [agent] preds={preds} | TP={tp} FP={fp} FN={fn} | {lat}s | tokens={p_tok}+{c_tok}")
+                             append_record(args.out, {
+                                 **base_record,
++                                **fact_scores,
++                                "override_discarded": ov_discarded,
++                                "override_added": ov_added,
+                                 "status": "ok",
+                                 "predictions": preds,
+                                 "tp": tp,
+@@ -896,6 +1207,8 @@ def main() -> None:
+                             })
+                 finally:
+                     prometheus.set_eval_time(None)
++                    if sc.get("teardown"):
++                        sc["teardown"]()
+     finally:
+         prometheus.set_eval_time(None)
+         reset_slurm()
+diff --git a/scripts/summarize.py b/scripts/summarize.py
+index fbaa2cf..dc1e982 100755
+--- a/scripts/summarize.py
++++ b/scripts/summarize.py
+@@ -17,7 +17,7 @@ CLASSIFICATIONS = (
+ )
+ SCOPES = ("cluster", "node")
+ EXTENDED_SCENARIO_IDS = {"k8s_multi_cluster_concurrent"}
+-SUBSETS = ("base", "extended", "holdout")
++SUBSETS = ("base", "extended", "holdout", "investigation")
+ 
+ 
+ def wilson_ci(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
+@@ -153,7 +153,9 @@ def breakdown_by_finding_field(
+ 
+ 
+ def scenario_subset(scenario_id: str) -> str:
+-    """Classify a scenario identifier into 'base', 'extended', or 'holdout'."""
++    """Classify a scenario identifier into 'base', 'extended', 'holdout', or 'investigation'."""
++    if scenario_id.startswith("inv_"):
++        return "investigation"
+     if scenario_id.startswith("holdout_"):
+         return "holdout"
+     if scenario_id in EXTENDED_SCENARIO_IDS:
+@@ -161,6 +163,70 @@ def scenario_subset(scenario_id: str) -> str:
+     return "base"
+ 
+ 
++def summarize_investigation_metrics(rows: list[dict]) -> dict:
++    """Aggregate expected_facts, expected_observations, override, recommendations, and grounding metrics."""
++    valid = [r for r in rows if r.get("status") == "ok"]
++    summary = summarize_group(rows)
++
++    facts_matched = sum(r.get("expected_facts_matched") or 0 for r in valid if r.get("expected_facts_total"))
++    facts_total = sum(r.get("expected_facts_total") or 0 for r in valid if r.get("expected_facts_total"))
++    obs_matched = sum(r.get("expected_obs_matched") or 0 for r in valid if r.get("expected_obs_total"))
++    obs_total = sum(r.get("expected_obs_total") or 0 for r in valid if r.get("expected_obs_total"))
++
++    has_override = any(
++        "rule_check_candidates" in r or r.get("override_discarded") is not None
++        for r in valid
++    )
++    cand_total = sum(
++        len(r.get("rule_check_candidates") or [])
++        for r in valid
++        if "rule_check_candidates" in r
++    )
++    ov_discarded = sum(
++        r.get("override_discarded") or 0
++        for r in valid
++        if r.get("override_discarded") is not None
++    )
++    ov_added = sum(
++        r.get("override_added") or 0
++        for r in valid
++        if r.get("override_added") is not None
++    )
++
++    has_recs = any(r.get("recommendations_count") is not None for r in valid)
++    recs_total = sum(
++        r.get("recommendations_count") or 0
++        for r in valid
++        if r.get("recommendations_count") is not None
++    )
++
++    if not has_override:
++        override_str = "N/A"
++    elif cand_total > 0:
++        override_str = (
++            f"disc={ov_discarded}/{cand_total} ({ov_discarded / cand_total * 100:.1f}%), "
++            f"add={ov_added}/{cand_total} ({ov_added / cand_total * 100:.1f}%)"
++        )
++    else:
++        override_str = f"disc={ov_discarded}/0, add={ov_added}/0"
++
++    return {
++        "facts_matched": facts_matched,
++        "facts_total": facts_total,
++        "facts": f"{facts_matched}/{facts_total} ({facts_matched / facts_total * 100:.1f}%)" if facts_total > 0 else "N/A",
++        "obs_matched": obs_matched,
++        "obs_total": obs_total,
++        "obs": f"{obs_matched}/{obs_total} ({obs_matched / obs_total * 100:.1f}%)" if obs_total > 0 else "N/A",
++        "candidates_total": cand_total if has_override else None,
++        "override_discarded": ov_discarded if has_override else None,
++        "override_added": ov_added if has_override else None,
++        "override": override_str,
++        "recommendations_count": recs_total if has_recs else None,
++        "recs": str(recs_total) if has_recs else "N/A",
++        "grounding": summary["grounding"],
++    }
++
++
+ def breakdown_by_subset(rows: list[dict]) -> list[dict]:
+     """Compute exact-match accuracy and micro-averaged metrics by arm and scenario subset."""
+     arms = sorted({r["arm"] for r in rows})
+@@ -282,6 +348,18 @@ def main() -> None:
+             f"{b['p']:<6} {b['r']:<6} {b['f1']:<6} {b['lat']}"
+         )
+ 
++    print("\n" + "=" * 116)
++    print("7. INVESTIGATION, OVERRIDE & EXPLANATION METRICS")
++    print("=" * 116)
++    print(f"{'Arm':<14} {'Facts':<18} {'Observations':<18} {'Override (disc / add)':<40} {'Recs':<8} {'Ground'}")
++    print("-" * 116)
++    for arm in arms:
++        inv = summarize_investigation_metrics([r for r in rows if r["arm"] == arm])
++        print(
++            f"{arm:<14} {inv['facts']:<18} {inv['obs']:<18} "
++            f"{inv['override']:<40} {inv['recs']:<8} {inv['grounding']}"
++        )
++
+ 
+ if __name__ == "__main__":
+     main()
+diff --git a/src/tcc/adapters.py b/src/tcc/adapters.py
+index 6e1e9ff..98c45fb 100644
+--- a/src/tcc/adapters.py
++++ b/src/tcc/adapters.py
+@@ -3,17 +3,39 @@
+ The LLM never sees PromQL or native metric names, only what comes out of here.
+ """
+ from abc import ABC, abstractmethod
++import time
+ 
+ from tcc import prometheus
+ from tcc.schema import ORCHESTRATOR_DIAGNOSES, NodeState, WorkloadState, envelope
+ 
+ SORT_KEYS = ("cpu_utilization", "mem_utilization", "cpu_allocated_ratio", "mem_allocated_ratio")
++K8S_HISTORY_METRICS = (
++    "cpu_allocated_ratio",
++    "cpu_utilization",
++    "mem_allocated_ratio",
++    "mem_utilization",
++    "pending_pods",
++    "unschedulable_pods",
++)
++SLURM_HISTORY_METRICS = (
++    "cpu_allocated_ratio",
++    "pending_jobs",
++    "held_jobs",
++    "unavailable_nodes",
++    "draining_nodes",
++    "failed_jobs",
++)
++_HISTORY_STEP_S = 15
+ _MB_TO_BYTES = 1024 * 1024
+ 
+ 
++def _label_filter(key: str, value: str) -> str:
++    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
++    return f'{key}="{escaped}"'
++
++
+ def _selector(cluster: str) -> str:
+-    escaped = cluster.replace("\\", "\\\\").replace('"', '\\"')
+-    return f'cluster="{escaped}"'
++    return _label_filter("cluster", cluster)
+ 
+ 
+ def _ratio(part: float | None, whole: float | None) -> float | None:
+@@ -68,6 +90,32 @@ class ClusterAdapter(ABC):
+         eval_time = self.eval_time if self.eval_time is not None else prometheus.get_eval_time()
+         return envelope(self.cluster, window_s, data, missing, eval_time=eval_time)
+ 
++    def _query_metric_history(
++        self,
++        metric: str,
++        promql: str,
++        window_s: int,
++        node: str | None = None,
++    ) -> dict:
++        end = self.eval_time if self.eval_time is not None else prometheus.get_eval_time()
++        if end is None:
++            end = time.time()
++        start = end - window_s
++        series = prometheus.query_range(promql, start=start, end=end, step=_HISTORY_STEP_S)
++        points = series[0]["values"] if series else []
++        vals = [v for _, v in points]
++        data = {
++            "metric": metric,
++            "node": node,
++            "step_s": _HISTORY_STEP_S,
++            "min": round(min(vals), 4) if vals else None,
++            "max": round(max(vals), 4) if vals else None,
++            "mean": round(sum(vals) / len(vals), 4) if vals else None,
++            "last": round(vals[-1], 4) if vals else None,
++            "samples": [{"timestamp": ts, "value": round(val, 4)} for ts, val in points],
++        }
++        return self._envelope(window_s, data, [])
++
+     @abstractmethod
+     def overview(self, window_s: int = 300) -> dict: ...
+ 
+@@ -75,6 +123,12 @@ class ClusterAdapter(ABC):
+     def list_nodes(self, state: str | None = None, sort_by: str = "cpu_utilization",
+                    limit: int = 20, window_s: int = 300) -> dict: ...
+ 
++    @abstractmethod
++    def list_pending_workloads(self, limit: int = 20, window_s: int = 300) -> dict: ...
++
++    @abstractmethod
++    def get_metric_history(self, metric: str, window_s: int = 300, node: str | None = None) -> dict: ...
++
+ 
+ class KubernetesAdapter(ClusterAdapter):
+     orchestrator = "kubernetes"
+@@ -246,6 +300,129 @@ class KubernetesAdapter(ClusterAdapter):
+         nodes.sort(key=lambda n: n[sort_by] if n[sort_by] is not None else -1, reverse=True)
+         return self._envelope(window_s, {"nodes": nodes[:limit], "total": len(nodes)}, missing)
+ 
++    def list_pending_workloads(self, limit: int = 20, window_s: int = 300) -> dict:
++        c = _selector(self.cluster)
++        pods: dict[tuple[str, str], dict] = {}
++
++        def _ensure(ns: str, name: str, phase: str) -> dict:
++            key = (ns, name)
++            if key not in pods:
++                pods[key] = {
++                    "name": name,
++                    "namespace": ns,
++                    "phase": phase,
++                    "reason": None,
++                    "requests": {"cpu_cores": None, "mem_bytes": None},
++                }
++            return pods[key]
++
++        for s in prometheus.query(f'kube_pod_status_phase{{{c},phase="Pending"}}'):
++            if s["value"] < 1:
++                continue
++            labels = s["labels"]
++            name = labels.get("pod")
++            if not name:
++                continue
++            _ensure(labels.get("namespace", "default"), name, "Pending")
++
++        unsched_keys: set[tuple[str, str]] = set()
++        for s in prometheus.query(f"kube_pod_status_unschedulable{{{c}}}"):
++            if s["value"] < 1:
++                continue
++            labels = s["labels"]
++            name = labels.get("pod")
++            if name:
++                unsched_keys.add((labels.get("namespace", "default"), name))
++
++        status_reasons: dict[tuple[str, str], str] = {}
++        for s in prometheus.query(f"kube_pod_status_reason{{{c}}}"):
++            if s["value"] < 1:
++                continue
++            labels = s["labels"]
++            name = labels.get("pod")
++            reason = labels.get("reason")
++            if name and reason:
++                status_reasons[(labels.get("namespace", "default"), name)] = reason
++
++        waiting_reasons: dict[tuple[str, str], str] = {}
++        for s in prometheus.query(f"kube_pod_container_status_waiting_reason{{{c}}}"):
++            if s["value"] < 1:
++                continue
++            labels = s["labels"]
++            name = labels.get("pod")
++            reason = labels.get("reason")
++            if not name or not reason:
++                continue
++            key = (labels.get("namespace", "default"), name)
++            waiting_reasons[key] = reason
++            if key not in pods and reason not in ("ContainerCreating", "PodInitializing"):
++                _ensure(key[0], name, "Waiting")
++
++        cpu_reqs: dict[tuple[str, str], float] = {}
++        for s in prometheus.query(f'kube_pod_container_resource_requests{{{c},resource="cpu"}}'):
++            labels = s["labels"]
++            name = labels.get("pod")
++            if name:
++                key = (labels.get("namespace", "default"), name)
++                cpu_reqs[key] = cpu_reqs.get(key, 0.0) + s["value"]
++
++        mem_reqs: dict[tuple[str, str], float] = {}
++        for s in prometheus.query(f'kube_pod_container_resource_requests{{{c},resource="memory"}}'):
++            labels = s["labels"]
++            name = labels.get("pod")
++            if name:
++                key = (labels.get("namespace", "default"), name)
++                mem_reqs[key] = mem_reqs.get(key, 0.0) + s["value"]
++
++        for key, entry in pods.items():
++            if key in waiting_reasons:
++                entry["reason"] = waiting_reasons[key]
++            elif key in unsched_keys:
++                entry["reason"] = "Unschedulable"
++            elif key in status_reasons:
++                entry["reason"] = status_reasons[key]
++            entry["requests"] = {
++                "cpu_cores": round(cpu_reqs[key], 4) if key in cpu_reqs else None,
++                "mem_bytes": mem_reqs[key] if key in mem_reqs else None,
++            }
++
++        ordered = [pods[k] for k in sorted(pods.keys())]
++        total_pending = sum(1 for item in ordered if item["phase"] == "Pending")
++        return self._envelope(
++            window_s,
++            {"workloads": ordered[:limit], "total_pending": total_pending, "total": len(ordered)},
++            [],
++        )
++
++    def get_metric_history(self, metric: str, window_s: int = 300, node: str | None = None) -> dict:
++        if metric not in K8S_HISTORY_METRICS:
++            raise ValueError(
++                f"unsupported metric '{metric}' for kubernetes; valid metrics: {list(K8S_HISTORY_METRICS)}"
++            )
++        c, w = _selector(self.cluster), f"{window_s}s"
++        sel = f"{c},{_label_filter('node', node)}" if node else c
++        queries = {
++            "cpu_allocated_ratio": (
++                f'sum(kube_pod_container_resource_requests{{{sel},resource="cpu"}}) '
++                f'/ sum(kube_node_status_allocatable{{{sel},resource="cpu"}})'
++            ),
++            "cpu_utilization": (
++                f'sum(rate(container_cpu_usage_seconds_total{{{sel}}}[{w}])) '
++                f'/ sum(kube_node_status_allocatable{{{sel},resource="cpu"}})'
++            ),
++            "mem_allocated_ratio": (
++                f'sum(kube_pod_container_resource_requests{{{sel},resource="memory"}}) '
++                f'/ sum(kube_node_status_allocatable{{{sel},resource="memory"}})'
++            ),
++            "mem_utilization": (
++                f'sum(container_memory_working_set_bytes{{{sel}}}) '
++                f'/ sum(kube_node_status_allocatable{{{sel},resource="memory"}})'
++            ),
++            "pending_pods": f'sum(kube_pod_status_phase{{{sel},phase="Pending"}}) or vector(0)',
++            "unschedulable_pods": f'sum(kube_pod_status_unschedulable{{{sel}}}) or vector(0)',
++        }
++        return self._query_metric_history(metric, queries[metric], window_s=window_s, node=node)
++
+ 
+ class SlurmAdapter(ClusterAdapter):
+     orchestrator = "slurm"
+@@ -449,6 +626,67 @@ class SlurmAdapter(ClusterAdapter):
+         nodes.sort(key=lambda n: n[sort_by] if n[sort_by] is not None else -1, reverse=True)
+         return self._envelope(window_s, {"nodes": nodes[:limit], "total": len(nodes)}, missing)
+ 
++    def list_pending_workloads(self, limit: int = 20, window_s: int = 300) -> dict:
++        c = _selector(self.cluster)
++        jobs_running = int(_scalar(f"slurm_jobs_running{{{c}}}") or 0)
++        jobs_pending = int(_scalar(f"slurm_jobs_pending{{{c}}}") or 0)
++        jobs_hold = int(_scalar(f"slurm_jobs_hold{{{c}}}") or 0)
++        jobs_failed = int(_scalar(f"slurm_jobs_failed{{{c}}}") or 0)
++        effective_pending = max(0, jobs_pending - jobs_hold)
++
++        pending_reasons: dict[str, int] = {}
++        for s in prometheus.query(f"slurm_jobs_pending_reason{{{c}}}"):
++            reason = s["labels"].get("reason")
++            count = int(s["value"])
++            if reason and count > 0:
++                pending_reasons[reason] = count
++
++        if jobs_hold > 0 and "hold" not in pending_reasons:
++            pending_reasons["hold"] = jobs_hold
++        wait_part_node_limit = int(_scalar(f"sum(slurm_partition_jobs_wait_part_node_limit{{{c}}})") or 0)
++        if wait_part_node_limit > 0 and "wait_part_node_limit" not in pending_reasons:
++            pending_reasons["wait_part_node_limit"] = wait_part_node_limit
++
++        explained_effective = sum(v for k, v in pending_reasons.items() if k != "hold")
++        other_pending = max(0, effective_pending - explained_effective)
++        if other_pending > 0:
++            pending_reasons["other"] = other_pending
++
++        min_cpu = _scalar(f"slurm_jobs_min_cpus_per_job{{{c}}}")
++        max_cpu = _scalar(f"slurm_jobs_max_cpus_per_job{{{c}}}")
++        data = {
++            "orchestrator": self.orchestrator,
++            "workloads_by_state": {
++                "pending": effective_pending,
++                "held": jobs_hold,
++                "running": jobs_running,
++                "failed": jobs_failed,
++            },
++            "pending_reasons": pending_reasons,
++            "total_pending": effective_pending,
++            "min_cpu_per_job": min_cpu,
++            "max_cpu_per_job": max_cpu,
++            "limit": limit,
++        }
++        return self._envelope(window_s, data, [])
++
++    def get_metric_history(self, metric: str, window_s: int = 300, node: str | None = None) -> dict:
++        if metric not in SLURM_HISTORY_METRICS:
++            raise ValueError(
++                f"unsupported metric '{metric}' for slurm; valid metrics: {list(SLURM_HISTORY_METRICS)}"
++            )
++        c = _selector(self.cluster)
++        sel = f"{c},{_label_filter('node', node)}" if node else c
++        queries = {
++            "cpu_allocated_ratio": f"sum(slurm_node_cpus_alloc{{{sel}}}) / sum(slurm_node_cpus{{{sel}}})",
++            "pending_jobs": f"(slurm_jobs_pending{{{c}}} - slurm_jobs_hold{{{c}}})",
++            "held_jobs": f"slurm_jobs_hold{{{c}}}",
++            "unavailable_nodes": f"(slurm_nodes_down{{{c}}} + slurm_nodes_drained{{{c}}})",
++            "draining_nodes": f"slurm_nodes_draining{{{c}}}",
++            "failed_jobs": f"slurm_jobs_failed{{{c}}}",
++        }
++        return self._query_metric_history(metric, queries[metric], window_s=window_s, node=node)
++
+ 
+ def get_adapter(cluster: str, eval_time: float | None = None) -> ClusterAdapter:
+     for c in discover_clusters():
+diff --git a/src/tcc/agent.py b/src/tcc/agent.py
+index b1c983f..a933fde 100644
+--- a/src/tcc/agent.py
++++ b/src/tcc/agent.py
+@@ -16,13 +16,13 @@ def build_system_prompt(thresholds: Thresholds = Thresholds()) -> str:
+ 
+ Workflow & Rules:
+ 1. Discover & Run Rule Checks: Call `list_clusters` to discover active clusters and their `supported_diagnoses`, then call `run_rule_checks(cluster, window_s)` for each inspected cluster to evaluate deterministic candidate rules for its supported classifications.
+-2. Verify & Override with Telemetry: Inspect raw telemetry using `get_cluster_overview` and `list_nodes` (especially when node-scoped diagnoses are supported or pending workloads exist) to confirm or discard each candidate returned by `run_rule_checks`. Check `window_sustained` persistence, `data_quality.missing_series`, node states, and resource allocation/utilization/free-capacity signals. You may override `run_rule_checks` (confirming an omitted anomaly or discarding a false positive) whenever the underlying telemetry evidence shows another cause.
+-3. Out-of-Taxonomy Observations: Record real operational anomalies outside the 5 classification types (`over_provisioned`, `under_provisioned`, `capacity_pressure`, `stranded_capacity`, `capacity_unavailable`) in `observations` (with `cluster`, `text`, and `evidence`), such as failed workload bursts, cordoned/unschedulable nodes, or unexpected missing telemetry. Note that Slurm natively exposes resource allocation rather than effective usage, so never report missing effective-usage series in Slurm as an anomaly or observation.
++2. Verify, Investigate Root Cause & Override with Telemetry: Inspect raw telemetry using `get_cluster_overview` and `list_nodes` (especially when node-scoped diagnoses are supported or pending workloads exist) to confirm or discard each candidate returned by `run_rule_checks`. Whenever workloads are pending or blocked (`workloads_by_state.pending > 0`, `unschedulable_pods > 0`, or `held > 0`), call `list_pending_workloads` to inspect per-pod resource requests (including impossible requests exceeding node capacity), waiting/unschedulable reasons (`CrashLoopBackOff`, `ImagePullBackOff`, `Unschedulable`), or Slurm queue reasons. Call `get_metric_history` to inspect temporal trends/transience across `window_s` (confirming sustained vs. transient bursts) and to check out-of-taxonomy signals such as `failed_jobs`. You may override `run_rule_checks` (confirming an omitted anomaly or discarding a false positive) whenever the underlying telemetry evidence shows another cause.
++3. Out-of-Taxonomy Observations: Record real operational anomalies outside the 5 classification types (`over_provisioned`, `under_provisioned`, `capacity_pressure`, `stranded_capacity`, `capacity_unavailable`) in `observations` (with `cluster`, `text`, and `evidence`), such as failed workload bursts, `CrashLoopBackOff`/`ImagePullBackOff` pods, cordoned/unschedulable nodes, or unexpected missing telemetry. Note that Slurm natively exposes resource allocation rather than effective usage, so never report missing effective-usage series in Slurm as an anomaly or observation.
+ 4. Grounded Explanations & Cross-Cluster Synthesis:
+    - Emit ONLY confirmed anomalies in `findings` (or `findings: []` when no anomaly criteria are met).
+    - For each finding, write a concise `explanation` (1 to 3 factual sentences) explaining the observed cause grounded in `evidence`.
+    - Write `cross_cluster_summary` (up to 1500 characters) synthesizing the comparative state across all inspected clusters, detected anomalies, affected resources, observations, and evidence-based causes. When a cluster is healthy, describe its state plainly without listing internal classification names.
+-   - Cite ONLY numbers explicitly returned by the diagnostic tools (`run_rule_checks`, `get_cluster_overview`, `list_nodes`, `list_clusters`). Never invent or extrapolate numbers.
++   - Cite ONLY numbers explicitly returned by the diagnostic tools (`run_rule_checks`, `get_cluster_overview`, `list_nodes`, `list_pending_workloads`, `get_metric_history`, `list_clusters`). Never invent or extrapolate numbers.
+    - Never emit remediation recommendations or prescriptive advice (no "recommend", "suggest", "advise", "should increase/scale/drain/...", etc.). Report only observed facts and causes, and finish by calling `submit_diagnosis`."""
+ 
+ 
+diff --git a/src/tcc/grounding.py b/src/tcc/grounding.py
+index 690e48a..a20183d 100644
+--- a/src/tcc/grounding.py
++++ b/src/tcc/grounding.py
+@@ -120,7 +120,7 @@ def find_ungrounded_numbers(
+ 
+ 
+ def check_numeric_grounding(record: dict) -> dict[str, Any]:
+-    """Verify recursively whether numbers in summary and evidence appear in trace tool outputs."""
++    """Verify recursively whether numbers in summaries, explanations, observations, and evidence appear in trace tool outputs."""
+     trace = record.get("trace") or []
+     tool_steps = [s for s in trace if s.get("tool") != "submit_diagnosis"]
+     if not tool_steps:
+@@ -128,30 +128,59 @@ def check_numeric_grounding(record: dict) -> dict[str, Any]:
+ 
+     tool_nums = extract_tool_numbers(trace)
+ 
+-    summary = record.get("summary") or record.get("cross_cluster_summary")
++    summary = record.get("summary")
++    cross_cluster_summary = record.get("cross_cluster_summary")
+     findings = record.get("predictions")
+-    if summary is None or findings is None:
+-        accepted = [
+-            s for s in trace
+-            if s.get("tool") == "submit_diagnosis" and s.get("result") == "accepted" and isinstance(s.get("arguments"), dict)
+-        ]
+-        if accepted:
+-            args = accepted[-1]["arguments"]
+-            if summary is None:
+-                summary = args.get("summary") or args.get("cross_cluster_summary")
+-            if findings is None:
+-                findings = args.get("findings")
++    observations = record.get("observations")
++
++    accepted = [
++        s for s in trace
++        if s.get("tool") == "submit_diagnosis" and s.get("result") == "accepted" and isinstance(s.get("arguments"), dict)
++    ]
++    if accepted:
++        args = accepted[-1]["arguments"]
++        if summary is None:
++            summary = args.get("summary")
++        if cross_cluster_summary is None:
++            cross_cluster_summary = args.get("cross_cluster_summary")
++        if findings is None:
++            findings = args.get("findings")
++        if observations is None:
++            observations = args.get("observations")
++
++    summary_texts: list[str] = []
++    for text in (summary, cross_cluster_summary):
++        if isinstance(text, str) and text and text not in summary_texts:
++            summary_texts.append(text)
+ 
+     reported: list[tuple[float, bool, int | None]] = []
+-    if summary:
++    for text in summary_texts:
+         reported.extend(
+             (val, is_pct, decimals)
+-            for val, is_pct, decimals in extract_numbers_with_precision(summary)
++            for val, is_pct, decimals in extract_numbers_with_precision(text)
+             if not is_trivial_small_int(val, is_pct)
+         )
+     for finding in findings or []:
+-        if isinstance(finding, dict) and "evidence" in finding:
++        if not isinstance(finding, dict):
++            continue
++        if "evidence" in finding:
+             reported.extend(extract_numbers_with_precision(finding["evidence"]))
++        explanation = finding.get("explanation")
++        if isinstance(explanation, str) and explanation:
++            reported.extend(
++                (val, is_pct, decimals)
++                for val, is_pct, decimals in extract_numbers_with_precision(explanation)
++                if not is_trivial_small_int(val, is_pct)
++            )
++    for obs in observations or []:
++        if isinstance(obs, dict):
++            obs_text = obs.get("text")
++            if isinstance(obs_text, str) and obs_text:
++                reported.extend(
++                    (val, is_pct, decimals)
++                    for val, is_pct, decimals in extract_numbers_with_precision(obs_text)
++                    if not is_trivial_small_int(val, is_pct)
++                )
+ 
+     grounded = 0
+     ungrounded: list[float] = []
+diff --git a/src/tcc/tools.py b/src/tcc/tools.py
+index eb10274..2b8682b 100644
+--- a/src/tcc/tools.py
++++ b/src/tcc/tools.py
+@@ -7,7 +7,13 @@ import re
+ from typing import Any
+ 
+ from tcc import baseline
+-from tcc.adapters import SORT_KEYS, discover_clusters, get_adapter
++from tcc.adapters import (
++    K8S_HISTORY_METRICS,
++    SLURM_HISTORY_METRICS,
++    SORT_KEYS,
++    discover_clusters,
++    get_adapter,
++)
+ from tcc.grounding import find_ungrounded_numbers
+ from tcc.prometheus import PrometheusError, get_eval_time
+ from tcc.schema import (
+@@ -20,10 +26,16 @@ from tcc.schema import (
+ 
+ _CLUSTER = {"type": "string", "description": "Cluster id, as returned by list_clusters."}
+ _WINDOW = {"type": "integer", "description": "Evaluation window in seconds.", "default": 300}
+-_RECOMMENDATION_RE = re.compile(
++RECOMMENDATION_RE = re.compile(
+     r"\b(recommend\w*|advise\w*|suggest\w*|should\s+(?:increase|decrease|reduce|scale|add|remove|drain|uncordon|restart|adjust|allocate|consider)|deveria\w*|recomend\w*|sugir\w*)\b",
+     re.IGNORECASE,
+ )
++_RECOMMENDATION_RE = RECOMMENDATION_RE
++
++
++def count_recommendations(texts: list[str]) -> int:
++    """Count prescriptive recommendation matches across submitted diagnostic texts."""
++    return sum(len(RECOMMENDATION_RE.findall(t)) for t in texts if t)
+ 
+ TOOLS = [
+     {
+@@ -64,6 +76,56 @@ TOOLS = [
+             },
+         },
+     },
++    {
++        "type": "function",
++        "function": {
++            "name": "list_pending_workloads",
++            "description": (
++                "Inspect pending or blocked workloads for one cluster. In Kubernetes, lists Pending or "
++                "error-Waiting pods (name, namespace, phase, reason such as Unschedulable/CrashLoopBackOff/"
++                "ImagePullBackOff, and CPU/memory requests). In Slurm, returns job counts by state, "
++                "pending reasons, and per-job CPU bounds when available."
++            ),
++            "parameters": {
++                "type": "object",
++                "properties": {
++                    "cluster": _CLUSTER,
++                    "limit": {"type": "integer", "default": 20},
++                    "window_s": _WINDOW,
++                },
++                "required": ["cluster"],
++            },
++        },
++    },
++    {
++        "type": "function",
++        "function": {
++            "name": "get_metric_history",
++            "description": (
++                "Query Prometheus range history (step=15s) over window_s for a cluster or node, "
++                "returning min, max, mean, last, and samples. "
++                f"Kubernetes metrics: {list(K8S_HISTORY_METRICS)}. "
++                f"Slurm metrics: {list(SLURM_HISTORY_METRICS)}."
++            ),
++            "parameters": {
++                "type": "object",
++                "properties": {
++                    "cluster": _CLUSTER,
++                    "metric": {
++                        "type": "string",
++                        "enum": sorted(set(K8S_HISTORY_METRICS) | set(SLURM_HISTORY_METRICS)),
++                        "description": "Metric identifier supported by the cluster's orchestrator.",
++                    },
++                    "window_s": _WINDOW,
++                    "node": {
++                        "type": "string",
++                        "description": "Optional node id to filter node-scoped metrics.",
++                    },
++                },
++                "required": ["cluster", "metric"],
++            },
++        },
++    },
+     {
+         "type": "function",
+         "function": {
+@@ -103,6 +165,19 @@ def _list_nodes(cluster: str, state: str | None = None, sort_by: str = "cpu_allo
+     return get_adapter(cluster).list_nodes(state, sort_by, limit, window_s)
+ 
+ 
++def _list_pending_workloads(cluster: str, limit: int = 20, window_s: int = 300) -> dict:
++    return get_adapter(cluster).list_pending_workloads(limit=limit, window_s=window_s)
++
++
++def _get_metric_history(
++    cluster: str,
++    metric: str,
++    window_s: int = 300,
++    node: str | None = None,
++) -> dict:
++    return get_adapter(cluster).get_metric_history(metric=metric, window_s=window_s, node=node)
++
++
+ def _rule_check_values(
+     classification: str,
+     ov_data: dict,
+@@ -316,6 +391,8 @@ _DISPATCH = {
+     "list_clusters": _list_clusters,
+     "get_cluster_overview": _overview,
+     "list_nodes": _list_nodes,
++    "list_pending_workloads": _list_pending_workloads,
++    "get_metric_history": _get_metric_history,
+     "run_rule_checks": run_rule_checks,
+ }
+ 
+diff --git a/tests/test_adapters.py b/tests/test_adapters.py
+index fce46bb..8fb0a23 100644
+--- a/tests/test_adapters.py
++++ b/tests/test_adapters.py
+@@ -5,14 +5,28 @@ import pytest
+ 
+ from tcc import baseline
+ from tcc import prometheus as prom_mod
+-from tcc.adapters import KubernetesAdapter, SlurmAdapter, discover_clusters, get_adapter
++from tcc.adapters import (
++    K8S_HISTORY_METRICS,
++    SLURM_HISTORY_METRICS,
++    KubernetesAdapter,
++    SlurmAdapter,
++    discover_clusters,
++    get_adapter,
++)
+ from tcc.schema import ORCHESTRATOR_DIAGNOSES
+ 
+ 
+-def _mock_prometheus(monkeypatch, resolver):
++def _mock_prometheus(monkeypatch, resolver, range_resolver=None):
+     real_client = httpx.Client
+ 
+     def handler(request: httpx.Request) -> httpx.Response:
++        if request.url.path.endswith("/api/v1/query_range"):
++            promql = request.url.params.get("query", "")
++            start = float(request.url.params["start"])
++            end = float(request.url.params["end"])
++            step = float(request.url.params["step"])
++            result = range_resolver(promql, start, end, step) if range_resolver else []
++            return httpx.Response(200, json={"status": "success", "data": {"result": result}})
+         promql = request.url.params.get("query", "")
+         result = resolver(promql)
+         return httpx.Response(200, json={"status": "success", "data": {"result": result}})
+@@ -369,3 +383,146 @@ def test_kubernetes_adapter_uses_allocatable_and_pending_or_vector_zero(monkeypa
+     assert ov["data"]["window_sustained"]["pending_min"] == 0
+     assert 'min_over_time((sum(kube_pod_status_phase{cluster="tcc-a",phase="Pending"}) or vector(0))[30s:15s])' in seen_queries
+     assert not any("kube_node_status_capacity" in q for q in seen_queries)
++
++
++def test_kubernetes_list_pending_workloads(monkeypatch):
++    def resolver(q: str) -> list[dict]:
++        if 'kube_pod_status_phase{cluster="tcc-a",phase="Pending"}' in q:
++            return [
++                _sample({"namespace": "default", "pod": "pending-big"}, 1),
++                _sample({"namespace": "prod", "pod": "pending-pull"}, 1),
++            ]
++        if 'kube_pod_status_unschedulable{cluster="tcc-a"}' in q:
++            return [_sample({"namespace": "default", "pod": "pending-big"}, 1)]
++        if 'kube_pod_status_reason{cluster="tcc-a"}' in q:
++            return [_sample({"namespace": "default", "pod": "pending-big", "reason": "Unschedulable"}, 1)]
++        if 'kube_pod_container_status_waiting_reason{cluster="tcc-a"}' in q:
++            return [
++                _sample({"namespace": "prod", "pod": "pending-pull", "reason": "ImagePullBackOff"}, 1),
++                _sample({"namespace": "prod", "pod": "crashing-app", "reason": "CrashLoopBackOff"}, 1),
++                _sample({"namespace": "prod", "pod": "starting-app", "reason": "ContainerCreating"}, 1),
++            ]
++        if 'kube_pod_container_resource_requests{cluster="tcc-a",resource="cpu"}' in q:
++            return [
++                _sample({"namespace": "default", "pod": "pending-big"}, 64),
++                _sample({"namespace": "prod", "pod": "pending-pull"}, 2),
++                _sample({"namespace": "prod", "pod": "crashing-app"}, 1),
++            ]
++        if 'kube_pod_container_resource_requests{cluster="tcc-a",resource="memory"}' in q:
++            return [
++                _sample({"namespace": "default", "pod": "pending-big"}, 128 * 1024**3),
++                _sample({"namespace": "prod", "pod": "pending-pull"}, 1024**3),
++            ]
++        return []
++
++    _mock_prometheus(monkeypatch, resolver)
++    adapter = KubernetesAdapter("tcc-a")
++    res = adapter.list_pending_workloads(limit=10, window_s=60)
++    data = res["data"]
++
++    assert data["total_pending"] == 2
++    assert data["total"] == 3
++    by_name = {w["name"]: w for w in data["workloads"]}
++    assert set(by_name.keys()) == {"pending-big", "pending-pull", "crashing-app"}
++    assert by_name["pending-big"] == {
++        "name": "pending-big",
++        "namespace": "default",
++        "phase": "Pending",
++        "reason": "Unschedulable",
++        "requests": {"cpu_cores": 64.0, "mem_bytes": float(128 * 1024**3)},
++    }
++    assert by_name["pending-pull"]["phase"] == "Pending"
++    assert by_name["pending-pull"]["reason"] == "ImagePullBackOff"
++    assert by_name["crashing-app"]["phase"] == "Waiting"
++    assert by_name["crashing-app"]["reason"] == "CrashLoopBackOff"
++
++    limited = adapter.list_pending_workloads(limit=1, window_s=60)
++    assert len(limited["data"]["workloads"]) == 1
++    assert limited["data"]["total_pending"] == 2
++
++
++def test_kubernetes_get_metric_history(monkeypatch):
++    seen_ranges: list[tuple[str, float, float, float]] = []
++
++    def range_resolver(q: str, start: float, end: float, step: float) -> list[dict]:
++        seen_ranges.append((q, start, end, step))
++        return [
++            {
++                "metric": {"cluster": "tcc-a"},
++                "values": [[1700000000, "0.2"], [1700000015, "0.4"], [1700000030, "0.6"]],
++            }
++        ]
++
++    _mock_prometheus(monkeypatch, lambda _q: [], range_resolver=range_resolver)
++    adapter = KubernetesAdapter("tcc-a", eval_time=1700000060.0)
++
++    res = adapter.get_metric_history("cpu_utilization", window_s=60, node="kwok-node-1")
++    data = res["data"]
++    assert data["metric"] == "cpu_utilization"
++    assert data["node"] == "kwok-node-1"
++    assert data["step_s"] == 15
++    assert data["min"] == 0.2
++    assert data["max"] == 0.6
++    assert data["mean"] == 0.4
++    assert data["last"] == 0.6
++    assert len(data["samples"]) == 3
++    assert seen_ranges[0][1:] == (1700000000.0, 1700000060.0, 15.0)
++    assert 'node="kwok-node-1"' in seen_ranges[0][0]
++
++    for valid_metric in K8S_HISTORY_METRICS:
++        out = adapter.get_metric_history(valid_metric, window_s=60)
++        assert out["data"]["metric"] == valid_metric
++
++    with pytest.raises(ValueError, match="cpu_allocated_ratio"):
++        adapter.get_metric_history("nonexistent_metric")
++
++
++def test_slurm_list_pending_workloads_and_get_metric_history(monkeypatch):
++    seen_ranges: list[tuple[str, float, float, float]] = []
++
++    def resolver(q: str) -> list[dict]:
++        if q.startswith("slurm_jobs_running{"):
++            return [_sample({}, 4)]
++        if q.startswith("slurm_jobs_pending{"):
++            return [_sample({}, 5)]
++        if q.startswith("slurm_jobs_hold{"):
++            return [_sample({}, 1)]
++        if q.startswith("slurm_jobs_failed{"):
++            return [_sample({}, 3)]
++        if q.startswith("slurm_jobs_pending_reason{"):
++            return [_sample({"reason": "Resources"}, 3)]
++        if "slurm_partition_jobs_wait_part_node_limit" in q:
++            return [_sample({}, 1)]
++        if q.startswith("slurm_jobs_min_cpus_per_job{"):
++            return [_sample({}, 2)]
++        if q.startswith("slurm_jobs_max_cpus_per_job{"):
++            return [_sample({}, 8)]
++        return []
++
++    def range_resolver(q: str, start: float, end: float, step: float) -> list[dict]:
++        seen_ranges.append((q, start, end, step))
++        return [{"metric": {}, "values": [[10, "1"], [25, "3"], [40, "5"]]}]
++
++    _mock_prometheus(monkeypatch, resolver, range_resolver=range_resolver)
++    adapter = SlurmAdapter("hpc-1", eval_time=1700000100.0)
++
++    pending = adapter.list_pending_workloads(limit=10, window_s=45)["data"]
++    assert pending["workloads_by_state"] == {"pending": 4, "held": 1, "running": 4, "failed": 3}
++    assert pending["pending_reasons"] == {"Resources": 3, "hold": 1, "wait_part_node_limit": 1}
++    assert pending["total_pending"] == 4
++    assert pending["min_cpu_per_job"] == 2.0
++    assert pending["max_cpu_per_job"] == 8.0
++
++    hist = adapter.get_metric_history("cpu_allocated_ratio", window_s=45, node="compute-1")["data"]
++    assert hist["min"] == 1.0
++    assert hist["max"] == 5.0
++    assert hist["mean"] == 3.0
++    assert hist["last"] == 5.0
++    assert 'node="compute-1"' in seen_ranges[-1][0]
++
++    for valid_metric in SLURM_HISTORY_METRICS:
++        out = adapter.get_metric_history(valid_metric, window_s=45)
++        assert out["data"]["metric"] == valid_metric
++
++    with pytest.raises(ValueError, match="failed_jobs"):
++        adapter.get_metric_history("cpu_utilization")
+diff --git a/tests/test_agent.py b/tests/test_agent.py
+index 50e3343..87d8396 100644
+--- a/tests/test_agent.py
++++ b/tests/test_agent.py
+@@ -102,6 +102,8 @@ def test_system_prompt_formats_thresholds_and_cluster_scope():
+     assert "run_rule_checks" in SYSTEM_PROMPT
+     assert "get_cluster_overview" in SYSTEM_PROMPT
+     assert "list_nodes" in SYSTEM_PROMPT
++    assert "list_pending_workloads" in SYSTEM_PROMPT
++    assert "get_metric_history" in SYSTEM_PROMPT
+     assert "override" in SYSTEM_PROMPT
+     assert "observations" in SYSTEM_PROMPT
+     assert "explanation" in SYSTEM_PROMPT
+@@ -109,6 +111,11 @@ def test_system_prompt_formats_thresholds_and_cluster_scope():
+     assert "1500" in SYSTEM_PROMPT
+     assert "never report missing effective-usage series in Slurm" in SYSTEM_PROMPT
+ 
++    tool_names = [t["function"]["name"] for t in agent_mod.TOOLS]
++    assert "list_pending_workloads" in tool_names
++    assert "get_metric_history" in tool_names
++    assert "run_rule_checks" in tool_names
++
+     for threshold_literal in ("0.70", "0.25", "0.85", "0.95", "0.80"):
+         assert threshold_literal not in SYSTEM_PROMPT
+ 
+diff --git a/tests/test_run_evaluation.py b/tests/test_run_evaluation.py
+index d8d19d0..66f4429 100644
+--- a/tests/test_run_evaluation.py
++++ b/tests/test_run_evaluation.py
+@@ -2,11 +2,15 @@ import json
+ import subprocess
+ 
+ from scripts import run_evaluation as run_eval_mod
++from scripts import summarize as summarize_mod
+ from scripts.run_evaluation import (
+     SCENARIOS,
+     _agent_eval_metadata,
++    compute_override_counts,
++    extract_rule_check_candidates,
+     metrics_from_counts,
+     scenario_suite,
++    score_expected_substrings,
+     score_predictions,
+     shuffle_scenarios_for_repeat,
+ )
+@@ -22,6 +26,7 @@ from scripts.summarize import (
+     micro_prf,
+     scenario_subset,
+     summarize_group,
++    summarize_investigation_metrics,
+     wilson_ci,
+ )
+ from tcc.llm import LLMClient
+@@ -62,7 +67,7 @@ def test_metrics_from_counts():
+ def test_scenarios_structural_invariants():
+     ids = [sc["id"] for sc in SCENARIOS]
+     assert len(ids) == len(set(ids))
+-    assert len(SCENARIOS) == 23
++    assert len(SCENARIOS) == 29
+     assert "k8s_boundary_full_no_pending" in ids
+     assert "slurm_positive_draining_with_pending" in ids
+     assert "k8s_multi_cluster_concurrent" in ids
+@@ -74,12 +79,21 @@ def test_scenarios_structural_invariants():
+         "holdout_k8s_tcc_b_isolated",
+         "holdout_slurm_capacity_pressure",
+     } <= set(ids)
++    assert {
++        "inv_k8s_impossible_pod_request",
++        "inv_slurm_impossible_job_request",
++        "inv_slurm_failed_jobs_burst",
++        "inv_k8s_missing_telemetry",
++        "inv_k8s_cordoned_node",
++        "inv_cross_cluster_k8s_pending_slurm_idle",
++    } <= set(ids)
+     assert any(sc["orchestrator"] == "multi" for sc in SCENARIOS)
+ 
+     suites = [scenario_suite(sc) for sc in SCENARIOS]
+     assert suites.count("base") == 16
+     assert suites.count("extended") == 1
+     assert suites.count("holdout") == 6
++    assert suites.count("investigation") == 6
+ 
+     for sc in SCENARIOS:
+         for exp in sc["expected"]:
+@@ -244,6 +258,61 @@ def test_extract_numbers_recursive_and_check_numeric_grounding():
+     assert res_bad["ungrounded"] == [99.0, 42.5]
+ 
+ 
++def test_check_numeric_grounding_covers_new_report_fields():
++    rec = {
++        "arm": "agent",
++        "status": "ok",
++        "summary": "Cluster tcc-a reserves 81.25% CPU while cluster hpc-1 has 12 failed jobs.",
++        "cross_cluster_summary": "Cluster tcc-a reserves 81.25% CPU while cluster hpc-1 has 12 failed jobs.",
++        "predictions": [
++            {
++                "cluster": "tcc-a",
++                "scope": "node",
++                "resource": "kwok-node-1",
++                "classification": "over_provisioned",
++                "evidence": {"cpu_allocated_ratio": 0.8125, "cpu_utilization": 0.0312},
++                "explanation": "Node kwok-node-1 reserves 81.25% CPU with 3.12% utilization across 1 node.",
++            }
++        ],
++        "observations": [
++            {
++                "cluster": "hpc-1",
++                "text": "Cluster hpc-1 experienced 12 failed jobs in the window.",
++                "evidence": {"failed": 12},
++            }
++        ],
++        "trace": [
++            {
++                "tool": "get_cluster_overview",
++                "result": json.dumps({"data": {"cpu": {"allocated_ratio": 0.8125}}}),
++            },
++            {
++                "tool": "list_nodes",
++                "result": json.dumps({"data": {"nodes": [{"id": "kwok-node-1", "cpu_utilization": 0.0312}]}}),
++            },
++            {
++                "tool": "get_metric_history",
++                "result": json.dumps({"data": {"metric": "failed_jobs", "max": 12}}),
++            },
++            {"tool": "submit_diagnosis", "result": "accepted"},
++        ],
++    }
++    res = check_numeric_grounding(rec)
++    # No double counting of identical summary/cross_cluster_summary:
++    # summary (81.25%, 12) + evidence (0.8125, 0.0312) + explanation (81.25%, 3.12%; 1 ignored) + obs (12) = 7
++    assert res["total"] == 7
++    assert res["grounded"] == 7
++    assert res["ungrounded"] == []
++
++    bad = {
++        **rec,
++        "predictions": [{**rec["predictions"][0], "explanation": "Node reserves 95.5% CPU."}],
++        "observations": [{"cluster": "hpc-1", "text": "Observed 44 failed jobs.", "evidence": {"failed": 12}}],
++    }
++    res_bad = check_numeric_grounding(bad)
++    assert res_bad["ungrounded"] == [95.5, 44.0]
++
++
+ def test_breakdown_by_finding_field():
+     rows = [
+         {
+@@ -420,12 +489,14 @@ def test_summarize_breakdown_by_subset():
+     assert scenario_subset("slurm_healthy_idle") == "base"
+     assert scenario_subset("k8s_multi_cluster_concurrent") == "extended"
+     assert scenario_subset("holdout_k8s_over_provisioned") == "holdout"
++    assert scenario_subset("inv_k8s_impossible_pod_request") == "investigation"
+ 
+     rows = [
+         {"arm": "agent", "scenario": "slurm_healthy_idle", "status": "ok", "tp": 0, "fp": 0, "fn": 0, "expected": [], "latency_s": 1.0},
+         {"arm": "agent", "scenario": "k8s_multi_cluster_concurrent", "status": "ok", "tp": 2, "fp": 0, "fn": 0, "expected": [{}], "latency_s": 2.0},
+         {"arm": "agent", "scenario": "holdout_k8s_over_provisioned", "status": "ok", "tp": 1, "fp": 0, "fn": 0, "expected": [{}], "latency_s": 1.5},
+         {"arm": "agent", "scenario": "holdout_k8s_under_provisioned", "status": "ok", "tp": 0, "fp": 0, "fn": 1, "expected": [{}], "latency_s": 1.5},
++        {"arm": "agent", "scenario": "inv_k8s_cordoned_node", "status": "ok", "tp": 0, "fp": 0, "fn": 0, "expected": [], "latency_s": 1.2},
+     ]
+     by_subset = {(b["arm"], b["subset"]): b for b in breakdown_by_subset(rows)}
+     assert by_subset[("agent", "base")]["exact"] == 1
+@@ -435,3 +506,275 @@ def test_summarize_breakdown_by_subset():
+     assert by_subset[("agent", "holdout")]["exact"] == 1
+     assert by_subset[("agent", "holdout")]["valid"] == 2
+     assert by_subset[("agent", "holdout")]["acc"] == "50.0%"
++    assert by_subset[("agent", "investigation")]["exact"] == 1
++    assert by_subset[("agent", "investigation")]["acc"] == "100.0%"
++
++
++def test_expected_facts_observations_and_override_metrics(monkeypatch, tmp_path):
++    facts = score_expected_substrings(
++        expected_facts=["unschedulable-huge-pod", "1000", "missing-fact"],
++        expected_observations=["failed", "tcc-b"],
++        cross_cluster_summary="Pod UNSCHEDULABLE-HUGE-POD requested 1000 CPUs.",
++        findings=[{"explanation": "Insufficient node CPU."}],
++        observations=[{"cluster": "hpc-1", "text": "Observed 5 FAILED jobs."}],
++    )
++    assert facts == {
++        "expected_facts_matched": 2,
++        "expected_facts_total": 3,
++        "expected_obs_matched": 1,
++        "expected_obs_total": 2,
++    }
++
++    trace = [
++        {
++            "tool": "run_rule_checks",
++            "arguments": {"cluster": "tcc-a"},
++            "result": json.dumps({
++                "cluster": "tcc-a",
++                "data": {
++                    "orchestrator": "kubernetes",
++                    "checks": [
++                        {
++                            "classification": "over_provisioned",
++                            "met": True,
++                            "findings": [
++                                {"cluster": "tcc-a", "scope": "node", "resource": "kwok-node-1", "classification": "over_provisioned"}
++                            ],
++                        },
++                        {
++                            "classification": "stranded_capacity",
++                            "met": False,
++                            "findings": [],
++                        },
++                    ],
++                },
++            }),
++        },
++        {
++            "tool": "run_rule_checks",
++            "arguments": {"cluster": "hpc-1"},
++            "result": json.dumps({
++                "cluster": "hpc-1",
++                "data": {
++                    "orchestrator": "slurm",
++                    "checks": [
++                        {
++                            "classification": "capacity_unavailable",
++                            "met": True,
++                            "findings": [
++                                {"cluster": "hpc-1", "scope": "cluster", "resource": "hpc-1", "classification": "capacity_unavailable"}
++                            ],
++                        }
++                    ],
++                },
++            }),
++        },
++    ]
++    cands = extract_rule_check_candidates(trace)
++    assert cands == [
++        ("tcc-a", "node", "kwok-node-1", "over_provisioned"),
++        ("hpc-1", "cluster", "hpc-1", "capacity_unavailable"),
++    ]
++    # Agent keeps tcc-a finding, discards hpc-1 finding, and adds a stranded_capacity finding
++    preds = [
++        {"cluster": "tcc-a", "scope": "node", "resource": "kwok-node-1", "classification": "over_provisioned"},
++        {"cluster": "tcc-a", "scope": "cluster", "resource": "tcc-a", "classification": "stranded_capacity"},
++    ]
++    assert compute_override_counts(cands, preds) == (1, 1)
++
++    # End-to-end check on run_evaluation.main() for an investigation scenario with agent arm
++    out_path = tmp_path / "inv.jsonl"
++    sc = next(s for s in SCENARIOS if s["id"] == "inv_k8s_impossible_pod_request")
++    monkeypatch.setitem(sc, "setup", lambda: None)
++    monkeypatch.setitem(sc, "wait_s", 0)
++    monkeypatch.setattr(run_eval_mod, "reset_slurm", lambda: None)
++    monkeypatch.setattr(run_eval_mod, "reset_k8s", lambda require_secondary=False: None)
++    monkeypatch.setattr(run_eval_mod.time, "sleep", lambda _s: None)
++    monkeypatch.setattr(
++        run_eval_mod.subprocess,
++        "run",
++        lambda *a, **kw: subprocess.CompletedProcess(a[0] if a else [], 0, stdout="", stderr=""),
++    )
++
++    class _FakeLLM:
++        model = "fake-llm"
++        temperature = 0.0
++        base_url = "https://example.test/v1"
++
++    monkeypatch.setattr(run_eval_mod, "LLMClient", lambda temperature=0.0: _FakeLLM())
++    monkeypatch.setattr(
++        run_eval_mod,
++        "run_agent",
++        lambda task, llm, max_steps=8: {
++            "diagnosis": {
++                "cross_cluster_summary": "Cluster tcc-a has pending pod unschedulable-huge-pod requesting 1000 CPUs.",
++                "summary": "Cluster tcc-a has pending pod unschedulable-huge-pod requesting 1000 CPUs.",
++                "findings": [
++                    {
++                        "cluster": "tcc-a",
++                        "scope": "cluster",
++                        "resource": "tcc-a",
++                        "classification": "stranded_capacity",
++                        "evidence": {"pending_min": 1, "cpu_idle": 32.0},
++                        "explanation": "Pod unschedulable-huge-pod requests 1000 CPUs while total idle CPU is 32.0.",
++                    }
++                ],
++                "observations": [],
++            },
++            "report": "Cluster tcc-a has pending pod unschedulable-huge-pod requesting 1000 CPUs.",
++            "steps": 3,
++            "trace": [
++                {
++                    "tool": "run_rule_checks",
++                    "arguments": {"cluster": "tcc-a", "window_s": 30},
++                    "result": json.dumps({
++                        "cluster": "tcc-a",
++                        "data": {
++                            "orchestrator": "kubernetes",
++                            "checks": [
++                                {
++                                    "classification": "stranded_capacity",
++                                    "met": True,
++                                    "findings": [
++                                        {"cluster": "tcc-a", "scope": "cluster", "resource": "tcc-a", "classification": "stranded_capacity"}
++                                    ],
++                                }
++                            ],
++                        },
++                    }),
++                },
++                {
++                    "tool": "list_pending_workloads",
++                    "arguments": {"cluster": "tcc-a"},
++                    "result": json.dumps({
++                        "cluster": "tcc-a",
++                        "data": {
++                            "workloads": [{"name": "unschedulable-huge-pod", "requests": {"cpu_cores": 1000.0}}],
++                            "total_pending": 1,
++                        },
++                    }),
++                },
++                {"tool": "submit_diagnosis", "arguments": {}, "result": "accepted"},
++            ],
++            "stats": [{"model": "fake-llm", "prompt_tokens": 10, "completion_tokens": 5, "retries": 0}],
++            "error": None,
++        },
++    )
++    monkeypatch.setattr(
++        "sys.argv",
++        [
++            "run_evaluation",
++            "--arms",
++            "agent",
++            "--suite",
++            "investigation",
++            "--only",
++            "inv_k8s_impossible_pod_request",
++            "--out",
++            str(out_path),
++        ],
++    )
++    run_eval_mod.main()
++
++    rec = json.loads(out_path.read_text(encoding="utf-8").strip())
++    assert rec["observations"] == []
++    assert "unschedulable-huge-pod" in rec["cross_cluster_summary"]
++    assert rec["expected_facts_matched"] == 2
++    assert rec["expected_facts_total"] == 2
++    assert rec["expected_obs_matched"] == 0
++    assert rec["expected_obs_total"] == 0
++    assert rec["rule_check_candidates"] == [["tcc-a", "cluster", "tcc-a", "stranded_capacity"]]
++    assert rec["override_discarded"] == 0
++    assert rec["override_added"] == 0
++    assert rec["recommendations_count"] == 0
++
++
++def test_summarize_supports_v5_and_v6_investigation_metrics(tmp_path, monkeypatch, capsys):
++    # v5-style log without new investigation fields
++    v5_path = tmp_path / "v5.jsonl"
++    v5_rows = [
++        {
++            "arm": "agent",
++            "scenario": "slurm_healthy_idle",
++            "category": "negative",
++            "status": "ok",
++            "tp": 0,
++            "fp": 0,
++            "fn": 0,
++            "expected": [],
++            "predictions": [],
++            "latency_s": 1.0,
++            "prompt_tokens": 10,
++            "completion_tokens": 5,
++            "trace": [{"tool": "list_clusters", "result": "{}"}],
++        },
++        {
++            "arm": "deterministic",
++            "scenario": "slurm_healthy_idle",
++            "category": "negative",
++            "status": "ok",
++            "tp": 0,
++            "fp": 0,
++            "fn": 0,
++            "expected": [],
++            "predictions": [],
++            "latency_s": 0.1,
++            "trace": [],
++        },
++    ]
++    v5_path.write_text("\n".join(json.dumps(r) for r in v5_rows) + "\n", encoding="utf-8")
++
++    monkeypatch.setattr("sys.argv", ["summarize", "--input", str(v5_path)])
++    summarize_mod.main()
++    v5_out = capsys.readouterr().out
++    assert "7. INVESTIGATION, OVERRIDE & EXPLANATION METRICS" in v5_out
++    assert summarize_investigation_metrics([v5_rows[0]])["facts"] == "N/A"
++    assert summarize_investigation_metrics([v5_rows[0]])["override"] == "N/A"
++    assert summarize_investigation_metrics([v5_rows[0]])["recs"] == "N/A"
++
++    # v6-style log with investigation fields
++    v6_path = tmp_path / "v6.jsonl"
++    v6_rows = [
++        {
++            "arm": "agent",
++            "scenario": "inv_slurm_failed_jobs_burst",
++            "category": "negative",
++            "status": "ok",
++            "tp": 0,
++            "fp": 0,
++            "fn": 0,
++            "expected": [],
++            "predictions": [],
++            "cross_cluster_summary": "Cluster hpc-1 observed 12 failed jobs.",
++            "observations": [{"cluster": "hpc-1", "text": "Observed 12 failed jobs.", "evidence": {"failed": 12}}],
++            "expected_facts_matched": 1,
++            "expected_facts_total": 1,
++            "expected_obs_matched": 1,
++            "expected_obs_total": 1,
++            "rule_check_candidates": [["hpc-1", "cluster", "hpc-1", "capacity_pressure"]],
++            "override_discarded": 1,
++            "override_added": 0,
++            "recommendations_count": 0,
++            "latency_s": 2.0,
++            "prompt_tokens": 50,
++            "completion_tokens": 20,
++            "trace": [
++                {"tool": "get_metric_history", "result": json.dumps({"max": 12})},
++                {"tool": "submit_diagnosis", "result": "accepted"},
++            ],
++        }
++    ]
++    v6_path.write_text(json.dumps(v6_rows[0]) + "\n", encoding="utf-8")
++
++    inv_metrics = summarize_investigation_metrics(v6_rows)
++    assert inv_metrics["facts"] == "1/1 (100.0%)"
++    assert inv_metrics["obs"] == "1/1 (100.0%)"
++    assert inv_metrics["override"] == "disc=1/1 (100.0%), add=0/1 (0.0%)"
++    assert inv_metrics["recs"] == "0"
++    assert inv_metrics["grounding"] == "100.0%"
++
++    monkeypatch.setattr("sys.argv", ["summarize", "--input", str(v6_path)])
++    summarize_mod.main()
++    v6_out = capsys.readouterr().out
++    assert "1/1 (100.0%)" in v6_out
++    assert "disc=1/1 (100.0%), add=0/1 (0.0%)" in v6_out
+diff --git a/tests/test_schema.py b/tests/test_schema.py
+index 7f2a52f..ca81e34 100644
+--- a/tests/test_schema.py
++++ b/tests/test_schema.py
+@@ -467,3 +467,10 @@ def test_run_rule_checks_registered_and_evaluates_supported_diagnoses(monkeypatc
+     assert slurm_checks["capacity_unavailable"]["values"]["unavailable_or_draining_nodes_min"] == 1
+     assert slurm_checks["capacity_pressure"]["met"] is False
+     assert slurm_checks["stranded_capacity"]["met"] is False
++
++    pending_res = json.loads(run_tool("list_pending_workloads", {"cluster": "tcc-a", "window_s": 30}))
++    assert pending_res["cluster"] == "tcc-a"
++    assert pending_res["data"]["total_pending"] == 0
++
++    bad_hist = json.loads(run_tool("get_metric_history", {"cluster": "tcc-a", "metric": "invalid_metric"}))
++    assert "error" in bad_hist and "unsupported metric" in bad_hist["error"]

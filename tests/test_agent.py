@@ -102,12 +102,19 @@ def test_system_prompt_formats_thresholds_and_cluster_scope():
     assert "run_rule_checks" in SYSTEM_PROMPT
     assert "get_cluster_overview" in SYSTEM_PROMPT
     assert "list_nodes" in SYSTEM_PROMPT
+    assert "list_pending_workloads" in SYSTEM_PROMPT
+    assert "get_metric_history" in SYSTEM_PROMPT
     assert "override" in SYSTEM_PROMPT
     assert "observations" in SYSTEM_PROMPT
     assert "explanation" in SYSTEM_PROMPT
     assert "cross_cluster_summary" in SYSTEM_PROMPT
     assert "1500" in SYSTEM_PROMPT
     assert "never report missing effective-usage series in Slurm" in SYSTEM_PROMPT
+
+    tool_names = [t["function"]["name"] for t in agent_mod.TOOLS]
+    assert "list_pending_workloads" in tool_names
+    assert "get_metric_history" in tool_names
+    assert "run_rule_checks" in tool_names
 
     for threshold_literal in ("0.70", "0.25", "0.85", "0.95", "0.80"):
         assert threshold_literal not in SYSTEM_PROMPT

@@ -467,3 +467,10 @@ def test_run_rule_checks_registered_and_evaluates_supported_diagnoses(monkeypatc
     assert slurm_checks["capacity_unavailable"]["values"]["unavailable_or_draining_nodes_min"] == 1
     assert slurm_checks["capacity_pressure"]["met"] is False
     assert slurm_checks["stranded_capacity"]["met"] is False
+
+    pending_res = json.loads(run_tool("list_pending_workloads", {"cluster": "tcc-a", "window_s": 30}))
+    assert pending_res["cluster"] == "tcc-a"
+    assert pending_res["data"]["total_pending"] == 0
+
+    bad_hist = json.loads(run_tool("get_metric_history", {"cluster": "tcc-a", "metric": "invalid_metric"}))
+    assert "error" in bad_hist and "unsupported metric" in bad_hist["error"]

@@ -1,5 +1,6 @@
 """Controlled multi-orchestrator scenario runner and evaluation harness (Slurm + Kubernetes/KWOK)."""
 import argparse
+import json
 import random
 import subprocess
 import time
@@ -11,6 +12,7 @@ from tcc.baseline import run_deterministic
 from tcc.llm import LLMClient
 from tcc.runlog import append_record, new_run_id, reproducibility_metadata
 from tcc.schema import Thresholds, thresholds_hash
+from tcc.tools import count_recommendations
 
 SLURM_COMPOSE = [
     "docker",
@@ -100,6 +102,11 @@ def _has_kubectl_context(context: str) -> bool:
 
 def _reset_k8s_context(context: str) -> None:
     subprocess.run(
+        ["kubectl", "--context", context, "uncordon", "kwok-node-1", "kwok-node-2", "kwok-node-3"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    subprocess.run(
         ["kubectl", "--context", context, "delete", "pods", "--all", "--force", "--grace-period=0"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -130,9 +137,18 @@ def _reset_k8s_context(context: str) -> None:
     raise RuntimeError(f"reset_k8s ({context}) failed: pods still present:\n{last_out}")
 
 
+def _ensure_ksm_running(container_name: str = "ksm-tcc-b") -> None:
+    subprocess.run(
+        ["docker", "start", container_name],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
 def reset_k8s(require_secondary: bool = False) -> None:
     _reset_k8s_context(K8S_CONTEXT)
     if require_secondary or _has_kubectl_context(K8S_CONTEXT_B):
+        _ensure_ksm_running("ksm-tcc-b")
         _reset_k8s_context(K8S_CONTEXT_B)
 
 
@@ -609,14 +625,158 @@ SCENARIOS = [
             }
         ],
     },
+    # ==================== INVESTIGATION / ROOT-CAUSE SCENARIOS ====================
+    {
+        "id": "inv_k8s_impossible_pod_request",
+        "orchestrator": "kubernetes",
+        "cluster": K8S_CLUSTER,
+        "category": "positive",
+        "window_s": 30,
+        "wait_s": 55,
+        "setup": lambda: (
+            subprocess.run(
+                ["kubectl", "--context", K8S_CONTEXT, "delete", "node", "kwok-node-1", "--ignore-not-found"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ),
+            _kubectl_apply(
+                "---\n".join([
+                    _k8s_node("kwok-node-1", "16"),
+                    _k8s_node("kwok-node-2", "16"),
+                    _k8s_pod("unschedulable-huge-pod", "1000", "8Gi", "0", "0"),
+                ])
+            ),
+        ),
+        "expected": [
+            {
+                "cluster": K8S_CLUSTER,
+                "scope": "cluster",
+                "resource": K8S_CLUSTER,
+                "classification": "stranded_capacity",
+            }
+        ],
+        "expected_facts": ["unschedulable-huge-pod", "1000"],
+        "expected_observations": [],
+    },
+    {
+        "id": "inv_slurm_impossible_job_request",
+        "orchestrator": "slurm",
+        "cluster": SLURM_CLUSTER,
+        "category": "positive",
+        "window_s": 45,
+        "wait_s": 70,
+        "setup": lambda: _slurm_exec('sbatch -c 8 -o /dev/null --wrap "sleep 120"'),
+        "expected": [
+            {
+                "cluster": SLURM_CLUSTER,
+                "scope": "cluster",
+                "resource": SLURM_CLUSTER,
+                "classification": "stranded_capacity",
+            }
+        ],
+        "expected_facts": ["8"],
+        "expected_observations": [],
+    },
+    {
+        "id": "inv_slurm_failed_jobs_burst",
+        "orchestrator": "slurm",
+        "cluster": SLURM_CLUSTER,
+        "category": "negative",
+        "window_s": 45,
+        "wait_s": 70,
+        "setup": lambda: [_slurm_exec('sbatch -o /dev/null --wrap "exit 1"') for _ in range(5)],
+        "expected": [],
+        "expected_facts": ["5"],
+        "expected_observations": ["failed"],
+    },
+    {
+        "id": "inv_k8s_missing_telemetry",
+        "orchestrator": "kubernetes",
+        "clusters": [K8S_CLUSTER, K8S_CLUSTER_B],
+        "category": "negative",
+        "window_s": 30,
+        "wait_s": 55,
+        "setup": lambda: subprocess.run(
+            ["docker", "stop", "ksm-tcc-b"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ),
+        "teardown": lambda: _ensure_ksm_running("ksm-tcc-b"),
+        "expected": [],
+        "expected_facts": ["tcc-b"],
+        "expected_observations": ["tcc-b"],
+    },
+    {
+        "id": "inv_k8s_cordoned_node",
+        "orchestrator": "kubernetes",
+        "cluster": K8S_CLUSTER,
+        "category": "negative",
+        "window_s": 30,
+        "wait_s": 55,
+        "setup": lambda: (
+            subprocess.run(
+                ["kubectl", "--context", K8S_CONTEXT, "delete", "node", "kwok-node-1", "--ignore-not-found"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ),
+            _kubectl_apply(
+                "---\n".join([
+                    _k8s_node("kwok-node-1", "16"),
+                    _k8s_node("kwok-node-2", "16"),
+                ])
+            ),
+            subprocess.run(
+                ["kubectl", "--context", K8S_CONTEXT, "cordon", "kwok-node-2"],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ),
+        ),
+        "teardown": lambda: subprocess.run(
+            ["kubectl", "--context", K8S_CONTEXT, "uncordon", "kwok-node-2"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ),
+        "expected": [],
+        "expected_facts": ["kwok-node-2"],
+        "expected_observations": ["kwok-node-2"],
+    },
+    {
+        "id": "inv_cross_cluster_k8s_pending_slurm_idle",
+        "orchestrator": "multi",
+        "clusters": [K8S_CLUSTER, SLURM_CLUSTER],
+        "category": "positive",
+        "window_s": 45,
+        "wait_s": 70,
+        "setup": lambda: _kubectl_apply(
+            "---\n".join([
+                _k8s_pod("inv-fill-node", "30", "32Gi", "24", "16Gi", node="kwok-node-1"),
+                _k8s_pod("inv-pending-pod", "4", "8Gi", "1", "1Gi"),
+            ])
+        ),
+        "expected": [
+            {
+                "cluster": K8S_CLUSTER,
+                "scope": "cluster",
+                "resource": K8S_CLUSTER,
+                "classification": "capacity_pressure",
+            }
+        ],
+        "expected_facts": ["tcc-a", "hpc-1"],
+        "expected_observations": [],
+    },
 ]
 
 EXTENDED_SCENARIO_IDS = {"k8s_multi_cluster_concurrent"}
 
 
 def scenario_suite(scenario: dict) -> str:
-    """Return suite bucket ('base', 'extended', or 'holdout') for a scenario."""
+    """Return suite bucket ('base', 'extended', 'holdout', or 'investigation') for a scenario."""
     sid = scenario["id"]
+    if sid.startswith("inv_"):
+        return "investigation"
     if sid.startswith("holdout_"):
         return "holdout"
     if sid in EXTENDED_SCENARIO_IDS:
@@ -677,6 +837,101 @@ def shuffle_scenarios_for_repeat(scenarios: list[dict], seed: int, repeat: int) 
     return ordered
 
 
+def extract_rule_check_candidates(trace: list[dict]) -> list[tuple[str, str, str, str]]:
+    """Return unique candidate findings with met=True from the latest run_rule_checks call per cluster."""
+    latest_by_cluster: dict[str, list[tuple[str, str, str, str]]] = {}
+    for step in trace:
+        if step.get("tool") != "run_rule_checks":
+            continue
+        raw_res = step.get("result")
+        payload = raw_res
+        if isinstance(raw_res, str):
+            try:
+                payload = json.loads(raw_res)
+            except ValueError:
+                continue
+        if not isinstance(payload, dict) or "error" in payload:
+            continue
+        cluster = payload.get("cluster") or (step.get("arguments") or {}).get("cluster")
+        data = payload.get("data") or {}
+        checks = data.get("checks") or []
+        cluster_candidates: list[tuple[str, str, str, str]] = []
+        for check in checks:
+            if not check.get("met"):
+                continue
+            findings = check.get("findings") or []
+            if findings:
+                for f in findings:
+                    cluster_candidates.append(_finding_key(f))
+            elif isinstance(cluster, str) and check.get("classification"):
+                cluster_candidates.append((cluster, "cluster", cluster, check["classification"]))
+        if isinstance(cluster, str):
+            latest_by_cluster[cluster] = cluster_candidates
+    candidates: list[tuple[str, str, str, str]] = []
+    for cl_cands in latest_by_cluster.values():
+        candidates.extend(cl_cands)
+    return candidates
+
+
+def compute_override_counts(
+    candidates: list[tuple[str, str, str, str]] | list[list[str]],
+    predictions: list[dict],
+) -> tuple[int, int]:
+    """Compute (override_discarded, override_added) comparing predictions against rule_check candidates."""
+    cand_counts = Counter(tuple(c[:4]) for c in candidates)
+    pred_counts = Counter(_finding_key(f) for f in predictions)
+    discarded = sum((cand_counts - pred_counts).values())
+    added = sum((pred_counts - cand_counts).values())
+    return discarded, added
+
+
+def score_expected_substrings(
+    expected_facts: list[str],
+    expected_observations: list[str],
+    cross_cluster_summary: str | None,
+    findings: list[dict],
+    observations: list[dict],
+) -> dict[str, int]:
+    """Count case-insensitive substring matches for expected_facts and expected_observations."""
+    obs_texts = [
+        obs["text"] for obs in observations if isinstance(obs, dict) and isinstance(obs.get("text"), str)
+    ]
+    all_texts = list(obs_texts)
+    if isinstance(cross_cluster_summary, str) and cross_cluster_summary:
+        all_texts.append(cross_cluster_summary)
+    for finding in findings:
+        if isinstance(finding, dict) and isinstance(finding.get("explanation"), str):
+            all_texts.append(finding["explanation"])
+
+    combined_lower = "\n".join(all_texts).lower()
+    obs_lower = "\n".join(obs_texts).lower()
+    return {
+        "expected_facts_matched": sum(1 for item in expected_facts if item.lower() in combined_lower),
+        "expected_facts_total": len(expected_facts),
+        "expected_obs_matched": sum(1 for item in expected_observations if item.lower() in obs_lower),
+        "expected_obs_total": len(expected_observations),
+    }
+
+
+def _submitted_texts(diagnosis: dict | None, fallback_report: str | None = None) -> list[str]:
+    if not diagnosis:
+        return [fallback_report] if isinstance(fallback_report, str) and fallback_report else []
+    texts: list[str] = []
+    ccs = diagnosis.get("cross_cluster_summary")
+    summary = diagnosis.get("summary")
+    if isinstance(ccs, str) and ccs:
+        texts.append(ccs)
+    if isinstance(summary, str) and summary and summary != ccs:
+        texts.append(summary)
+    for f in diagnosis.get("findings") or []:
+        if isinstance(f, dict) and isinstance(f.get("explanation"), str):
+            texts.append(f["explanation"])
+    for obs in diagnosis.get("observations") or []:
+        if isinstance(obs, dict) and isinstance(obs.get("text"), str):
+            texts.append(obs["text"])
+    return texts
+
+
 def _agent_eval_metadata(llm: LLMClient, stats: list[dict], max_steps: int) -> dict:
     """Collect per-run LLM execution and API response metadata for reproducibility."""
     api_models = [s.get("model") for s in stats if s.get("model")]
@@ -698,9 +953,9 @@ def main() -> None:
     parser.add_argument("--orchestrator", choices=["all", "slurm", "kubernetes", "multi"], default="all")
     parser.add_argument(
         "--suite",
-        choices=["all", "base", "extended", "holdout"],
+        choices=["all", "base", "extended", "holdout", "investigation"],
         default="all",
-        help="Scenario suite to run: 'base' (original 16), 'extended' (k8s multi-cluster), 'holdout' (out-of-sample), or 'all' (default).",
+        help="Scenario suite to run: 'base' (original 16), 'extended' (k8s multi-cluster), 'holdout' (out-of-sample), 'investigation' (6 root-cause scenarios), or 'all' (default).",
     )
     parser.add_argument("--only", nargs="*", help="Optional subset of scenario IDs to run.")
     parser.add_argument("--repeats", type=int, default=1, help="Number of full suite repetitions (default: 1).")
@@ -749,17 +1004,17 @@ def main() -> None:
                 reset_slurm()
                 reset_k8s(require_secondary=require_tcc_b)
                 time.sleep(16)
-                sc["setup"]()
-                setup_done_t = time.time()
-                if sc["orchestrator"] in ("slurm", "multi"):
-                    subprocess.run([*SLURM_COMPOSE, "bash", "-lc", "sinfo -N -h && squeue -h"], check=False)
-                print(f"Waiting {sc['wait_s']}s for window_s={sc['window_s']}s stabilization...")
-                time.sleep(sc["wait_s"])
-
-                eval_ts = time.time() - 5
-                observed_at_s = round(eval_ts - setup_done_t, 3)
-                prometheus.set_eval_time(eval_ts)
                 try:
+                    sc["setup"]()
+                    setup_done_t = time.time()
+                    if sc["orchestrator"] in ("slurm", "multi"):
+                        subprocess.run([*SLURM_COMPOSE, "bash", "-lc", "sinfo -N -h && squeue -h"], check=False)
+                    print(f"Waiting {sc['wait_s']}s for window_s={sc['window_s']}s stabilization...")
+                    time.sleep(sc["wait_s"])
+
+                    eval_ts = time.time() - 5
+                    observed_at_s = round(eval_ts - setup_done_t, 3)
+                    prometheus.set_eval_time(eval_ts)
                     if "deterministic" in args.arms:
                         totals["deterministic"]["runs"] += 1
                         repro = reproducibility_metadata(model="deterministic", prompt=None, run_id=run_id)
@@ -789,6 +1044,16 @@ def main() -> None:
                             totals["deterministic"]["fp"] += fp
                             totals["deterministic"]["fn"] += fn
                             totals["deterministic"]["latencies"].append(lat)
+                            det_fact_scores = score_expected_substrings(
+                                sc.get("expected_facts") or [],
+                                sc.get("expected_observations") or [],
+                                rep.cross_cluster_summary,
+                                preds,
+                                [],
+                            )
+                            det_recs = count_recommendations(
+                                _submitted_texts(rep.model_dump())
+                            )
                             print(f"  [deterministic] preds={preds} | TP={tp} FP={fp} FN={fn} | {lat}s")
                             append_record(args.out, {
                                 **det_base_record,
@@ -799,6 +1064,10 @@ def main() -> None:
                                 "fn": fn,
                                 "latency_s": lat,
                                 "summary": rep.summary,
+                                "cross_cluster_summary": rep.cross_cluster_summary,
+                                "observations": [],
+                                **det_fact_scores,
+                                "recommendations_count": det_recs,
                                 "error": None,
                             })
                         except Exception as exc:
@@ -844,7 +1113,24 @@ def main() -> None:
                         totals["agent"]["completion_tokens"] += c_tok
 
                         failed = out["error"] is not None or out["diagnosis"] is None
-                        summary = out["diagnosis"].get("summary") if not failed else out.get("report")
+                        diag = out["diagnosis"] or {}
+                        cross_cluster_summary = (
+                            diag.get("cross_cluster_summary")
+                            if not failed
+                            else out.get("report")
+                        )
+                        summary = (
+                            diag.get("summary") or cross_cluster_summary
+                            if not failed
+                            else out.get("report")
+                        )
+                        observations = diag.get("observations", []) if not failed else []
+                        rule_candidates = [list(c) for c in extract_rule_check_candidates(out["trace"])]
+                        expected_facts = sc.get("expected_facts") or []
+                        expected_obs = sc.get("expected_observations") or []
+                        recs_count = count_recommendations(
+                            _submitted_texts(out["diagnosis"], fallback_report=out.get("report"))
+                        )
                         base_record = {
                             **repro,
                             **agent_meta,
@@ -864,13 +1150,27 @@ def main() -> None:
                             "prompt_tokens": p_tok,
                             "completion_tokens": c_tok,
                             "summary": summary,
+                            "cross_cluster_summary": cross_cluster_summary,
+                            "observations": observations,
+                            "rule_check_candidates": rule_candidates,
+                            "recommendations_count": recs_count,
                             "trace": out["trace"],
                         }
                         if failed:
                             totals["agent"]["failures"] += 1
+                            fail_scores = score_expected_substrings(
+                                expected_facts,
+                                expected_obs,
+                                cross_cluster_summary,
+                                [],
+                                [],
+                            )
                             print(f"  [agent] FAILURE: {out['error']} | {lat}s | tokens={p_tok}+{c_tok}")
                             append_record(args.out, {
                                 **base_record,
+                                **fail_scores,
+                                "override_discarded": None,
+                                "override_added": None,
                                 "status": "error",
                                 "predictions": None,
                                 "tp": None,
@@ -879,14 +1179,25 @@ def main() -> None:
                                 "error": out["error"],
                             })
                         else:
-                            preds = out["diagnosis"].get("findings", [])
+                            preds = diag.get("findings", [])
                             tp, fp, fn = score_predictions(preds, sc["expected"])
                             totals["agent"]["tp"] += tp
                             totals["agent"]["fp"] += fp
                             totals["agent"]["fn"] += fn
+                            fact_scores = score_expected_substrings(
+                                expected_facts,
+                                expected_obs,
+                                cross_cluster_summary,
+                                preds,
+                                observations,
+                            )
+                            ov_discarded, ov_added = compute_override_counts(rule_candidates, preds)
                             print(f"  [agent] preds={preds} | TP={tp} FP={fp} FN={fn} | {lat}s | tokens={p_tok}+{c_tok}")
                             append_record(args.out, {
                                 **base_record,
+                                **fact_scores,
+                                "override_discarded": ov_discarded,
+                                "override_added": ov_added,
                                 "status": "ok",
                                 "predictions": preds,
                                 "tp": tp,
@@ -896,6 +1207,8 @@ def main() -> None:
                             })
                 finally:
                     prometheus.set_eval_time(None)
+                    if sc.get("teardown"):
+                        sc["teardown"]()
     finally:
         prometheus.set_eval_time(None)
         reset_slurm()
