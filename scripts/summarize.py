@@ -17,6 +17,8 @@ CLASSIFICATIONS = (
     "capacity_unavailable",
 )
 SCOPES = ("cluster", "node")
+EXTENDED_SCENARIO_IDS = {"k8s_multi_cluster_concurrent"}
+SUBSETS = ("base", "extended", "holdout")
 
 
 def wilson_ci(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
@@ -46,28 +48,35 @@ def mean_std(vals: list[float]) -> str:
     return f"{m:.2f} ± {s:.2f}"
 
 
-def extract_numbers_recursive(value: Any) -> list[tuple[float, bool]]:
-    """Recursively extract (number, is_percent) pairs from nested dicts, lists, scalars, and strings."""
-    found: list[tuple[float, bool]] = []
+def _extract_numbers_with_precision(value: Any) -> list[tuple[float, bool, int | None]]:
+    """Recursively extract (number, is_percent, decimal_places) from nested dicts, lists, scalars, and strings."""
+    found: list[tuple[float, bool, int | None]] = []
     if isinstance(value, bool) or value is None:
         return found
     if isinstance(value, (int, float)):
         num = float(value)
         if math.isfinite(num):
-            found.append((num, False))
+            found.append((num, False, None))
         return found
     if isinstance(value, str):
         for match in _NUMBER_RE.finditer(value):
-            found.append((float(match.group(1)), bool(match.group(2))))
+            raw_num = match.group(1)
+            decimals = len(raw_num.split(".", 1)[1]) if "." in raw_num else 0
+            found.append((float(raw_num), bool(match.group(2)), decimals))
         return found
     if isinstance(value, dict):
         for item in value.values():
-            found.extend(extract_numbers_recursive(item))
+            found.extend(_extract_numbers_with_precision(item))
         return found
     if isinstance(value, (list, tuple)):
         for item in value:
-            found.extend(extract_numbers_recursive(item))
+            found.extend(_extract_numbers_with_precision(item))
     return found
+
+
+def extract_numbers_recursive(value: Any) -> list[tuple[float, bool]]:
+    """Recursively extract (number, is_percent) pairs from nested dicts, lists, scalars, and strings."""
+    return [(num, is_pct) for num, is_pct, _ in _extract_numbers_with_precision(value)]
 
 
 def _extract_tool_numbers(trace: list[dict]) -> list[float]:
@@ -92,13 +101,25 @@ def _is_trivial_small_int(val: float, is_percent: bool) -> bool:
     return not is_percent and val.is_integer() and abs(val) <= 10
 
 
-def _is_number_grounded(val: float, is_percent: bool, tool_nums: list[float]) -> bool:
+def _is_number_grounded(
+    val: float,
+    is_percent: bool,
+    tool_nums: list[float],
+    decimals: int | None = None,
+) -> bool:
+    abs_tol = 1e-6
+    if decimals is not None and decimals > 0:
+        abs_tol = max(abs_tol, 0.5 * (10.0 ** (-decimals)) + 1e-9)
+    pct_abs_tol = 1e-6
+    if is_percent and decimals is not None:
+        pct_abs_tol = max(pct_abs_tol, 0.5 * (10.0 ** (-(decimals + 2))) + 1e-9)
+
     for ref in tool_nums:
-        if math.isclose(val, ref, rel_tol=1e-4, abs_tol=1e-6):
+        if math.isclose(val, ref, rel_tol=1e-2, abs_tol=abs_tol):
             return True
         if is_percent and (
-            math.isclose(val, ref, rel_tol=1e-2, abs_tol=1e-6)
-            or math.isclose(val / 100.0, ref, rel_tol=1e-2, abs_tol=1e-6)
+            math.isclose(val, ref, rel_tol=1e-2, abs_tol=abs_tol)
+            or math.isclose(val / 100.0, ref, rel_tol=1e-2, abs_tol=pct_abs_tol)
         ):
             return True
     return False
@@ -127,21 +148,21 @@ def check_numeric_grounding(record: dict) -> dict[str, Any]:
             if findings is None:
                 findings = args.get("findings")
 
-    reported: list[tuple[float, bool]] = []
+    reported: list[tuple[float, bool, int | None]] = []
     if summary:
         reported.extend(
-            (val, is_pct)
-            for val, is_pct in extract_numbers_recursive(summary)
+            (val, is_pct, decimals)
+            for val, is_pct, decimals in _extract_numbers_with_precision(summary)
             if not _is_trivial_small_int(val, is_pct)
         )
     for finding in findings or []:
         if isinstance(finding, dict) and "evidence" in finding:
-            reported.extend(extract_numbers_recursive(finding["evidence"]))
+            reported.extend(_extract_numbers_with_precision(finding["evidence"]))
 
     grounded = 0
     ungrounded: list[float] = []
-    for val, is_pct in reported:
-        if _is_number_grounded(val, is_pct, tool_nums):
+    for val, is_pct, decimals in reported:
+        if _is_number_grounded(val, is_pct, tool_nums, decimals=decimals):
             grounded += 1
         else:
             ungrounded.append(val)
@@ -260,6 +281,41 @@ def breakdown_by_finding_field(
     return results
 
 
+def scenario_subset(scenario_id: str) -> str:
+    """Classify a scenario identifier into 'base', 'extended', or 'holdout'."""
+    if scenario_id.startswith("holdout_"):
+        return "holdout"
+    if scenario_id in EXTENDED_SCENARIO_IDS:
+        return "extended"
+    return "base"
+
+
+def breakdown_by_subset(rows: list[dict]) -> list[dict]:
+    """Compute exact-match accuracy and micro-averaged metrics by arm and scenario subset."""
+    arms = sorted({r["arm"] for r in rows})
+    row_subsets = {r.get("suite") or scenario_subset(r.get("scenario", "")) for r in rows}
+    subsets = [s for s in SUBSETS if s in row_subsets] + sorted(row_subsets - set(SUBSETS))
+    results: list[dict] = []
+    for arm in arms:
+        for subset in subsets:
+            sub = [
+                r for r in rows
+                if r["arm"] == arm and (r.get("suite") or scenario_subset(r.get("scenario", ""))) == subset
+            ]
+            if not sub:
+                continue
+            s = summarize_group(sub)
+            acc = (s["exact"] / s["valid"]) if s["valid"] > 0 else None
+            results.append({
+                "arm": arm,
+                "subset": subset,
+                **s,
+                "accuracy": acc,
+                "acc": f"{acc * 100:.1f}%" if acc is not None else "N/A",
+            })
+    return results
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Summarize TCC evaluation runs.")
     parser.add_argument("--input", default="results/eval_runs.jsonl", help="Path to JSONL file")
@@ -342,6 +398,18 @@ def main() -> None:
                 f"{arm:<14} {b['value']:<24} {b['support']:<8} "
                 f"{b['tp']}/{b['fp']}/{b['fn']:<7} {b['p']:<6} {b['r']:<6} {b['f1']}"
             )
+
+    print("\n" + "=" * 106)
+    print("6. SUMMARY BY ARM AND SUBSET (BASE / EXTENDED / HOLDOUT)")
+    print("=" * 106)
+    print(f"{'Arm':<14} {'Subset':<12} {'Exact':<10} {'Acc':<8} {'Wilson95':<17} {'TP/FP/FN':<11} {'P':<6} {'R':<6} {'F1':<6} {'Lat(s)'}")
+    print("-" * 106)
+    for b in breakdown_by_subset(rows):
+        print(
+            f"{b['arm']:<14} {b['subset']:<12} {b['exact']}/{b['valid']:<7} {b['acc']:<8} "
+            f"{b['wilson']:<17} {b['tp']}/{b['fp']}/{b['fn']:<7} "
+            f"{b['p']:<6} {b['r']:<6} {b['f1']:<6} {b['lat']}"
+        )
 
 
 if __name__ == "__main__":

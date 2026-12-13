@@ -15,10 +15,12 @@ from scripts.summarize import (
     CLASSIFICATIONS,
     SCOPES,
     breakdown_by_finding_field,
+    breakdown_by_subset,
     check_numeric_grounding,
     extract_numbers_recursive,
     mean_std,
     micro_prf,
+    scenario_subset,
     summarize_group,
     wilson_ci,
 )
@@ -196,6 +198,38 @@ def test_extract_numbers_recursive_and_check_numeric_grounding():
     assert res_pct["rate"] == 1.0
     assert res_pct["ungrounded"] == []
 
+    rounded_decimal_rec = {
+        "arm": "agent",
+        "status": "ok",
+        "summary": (
+            "Node kwok-node-1 has cpu_utilization=0.91, mem_utilization=0.09, "
+            "and cpu_allocated_ratio=0.16."
+        ),
+        "predictions": [],
+        "trace": [
+            {
+                "tool": "list_nodes",
+                "arguments": {"cluster": "tcc-a"},
+                "result": json.dumps({
+                    "nodes": [
+                        {
+                            "id": "kwok-node-1",
+                            "cpu_utilization": 0.9063,
+                            "mem_utilization": 0.0938,
+                            "cpu_allocated_ratio": 0.1562,
+                        }
+                    ]
+                }),
+            },
+            {"tool": "submit_diagnosis", "arguments": {}, "result": "accepted"},
+        ],
+    }
+    res_dec = check_numeric_grounding(rounded_decimal_rec)
+    assert res_dec["total"] == 3
+    assert res_dec["grounded"] == 3
+    assert res_dec["rate"] == 1.0
+    assert res_dec["ungrounded"] == []
+
     ungrounded_rec = {
         **grounded_rec,
         "summary": "Cluster hpc-1 has 99 nodes.",
@@ -372,3 +406,24 @@ def test_run_evaluation_logs_seed_and_shuffles_per_repeat(monkeypatch, tmp_path)
     r2_order = [r["scenario"] for r in records if r["repeat"] == 2]
     assert r1_order == [sc["id"] for sc in shuffle_scenarios_for_repeat(holdout_scenarios, 123, 1)]
     assert r2_order == [sc["id"] for sc in shuffle_scenarios_for_repeat(holdout_scenarios, 123, 2)]
+
+
+def test_summarize_breakdown_by_subset():
+    assert scenario_subset("slurm_healthy_idle") == "base"
+    assert scenario_subset("k8s_multi_cluster_concurrent") == "extended"
+    assert scenario_subset("holdout_k8s_over_provisioned") == "holdout"
+
+    rows = [
+        {"arm": "agent", "scenario": "slurm_healthy_idle", "status": "ok", "tp": 0, "fp": 0, "fn": 0, "expected": [], "latency_s": 1.0},
+        {"arm": "agent", "scenario": "k8s_multi_cluster_concurrent", "status": "ok", "tp": 2, "fp": 0, "fn": 0, "expected": [{}], "latency_s": 2.0},
+        {"arm": "agent", "scenario": "holdout_k8s_over_provisioned", "status": "ok", "tp": 1, "fp": 0, "fn": 0, "expected": [{}], "latency_s": 1.5},
+        {"arm": "agent", "scenario": "holdout_k8s_under_provisioned", "status": "ok", "tp": 0, "fp": 0, "fn": 1, "expected": [{}], "latency_s": 1.5},
+    ]
+    by_subset = {(b["arm"], b["subset"]): b for b in breakdown_by_subset(rows)}
+    assert by_subset[("agent", "base")]["exact"] == 1
+    assert by_subset[("agent", "base")]["acc"] == "100.0%"
+    assert by_subset[("agent", "extended")]["exact"] == 1
+    assert by_subset[("agent", "extended")]["acc"] == "100.0%"
+    assert by_subset[("agent", "holdout")]["exact"] == 1
+    assert by_subset[("agent", "holdout")]["valid"] == 2
+    assert by_subset[("agent", "holdout")]["acc"] == "50.0%"

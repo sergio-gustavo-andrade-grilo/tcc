@@ -66,9 +66,9 @@ def test_kubernetes_adapter_normalizes_nodes_and_overview(monkeypatch):
             return [_sample({"node": "n1"}, 1), _sample({"node": "n2"}, 0), _sample({"node": "n3"}, 1)]
         if q.startswith("kube_node_spec_unschedulable"):
             return [_sample({"node": "n1"}, 0), _sample({"node": "n2"}, 0), _sample({"node": "n3"}, 1)]
-        if "kube_node_status_capacity" in q and 'resource="cpu"' in q:
+        if "kube_node_status_allocatable" in q and 'resource="cpu"' in q:
             return [_sample({"node": "n1"}, 16), _sample({"node": "n2"}, 16), _sample({"node": "n3"}, 16)]
-        if "kube_node_status_capacity" in q and 'resource="memory"' in q:
+        if "kube_node_status_allocatable" in q and 'resource="memory"' in q:
             return [_sample({"node": "n1"}, 1000), _sample({"node": "n2"}, 1000), _sample({"node": "n3"}, 1000)]
         if "kube_pod_container_resource_requests" in q and 'resource="cpu"' in q:
             return [_sample({"node": "n1"}, 12)]
@@ -128,9 +128,9 @@ def test_kubernetes_missing_usage_on_node_with_requests_returns_none_and_flags_u
             return [_sample({"node": "n1"}, 1), _sample({"node": "n2"}, 1)]
         if q.startswith("kube_node_spec_unschedulable"):
             return [_sample({"node": "n1"}, 0), _sample({"node": "n2"}, 0)]
-        if "kube_node_status_capacity" in q and 'resource="cpu"' in q:
+        if "kube_node_status_allocatable" in q and 'resource="cpu"' in q:
             return [_sample({"node": "n1"}, 32), _sample({"node": "n2"}, 32)]
-        if "kube_node_status_capacity" in q and 'resource="memory"' in q:
+        if "kube_node_status_allocatable" in q and 'resource="memory"' in q:
             return [_sample({"node": "n1"}, 1000), _sample({"node": "n2"}, 1000)]
         if "kube_pod_container_resource_requests" in q and 'resource="cpu"' in q:
             return [_sample({"node": "n1"}, 10), _sample({"node": "n2"}, 26)]
@@ -170,7 +170,7 @@ def test_kubernetes_utilization_vs_allocation_none_when_unallocated(monkeypatch)
             return [_sample({"node": "n1"})]
         if "kube_node_status_condition" in q:
             return [_sample({"node": "n1"}, 1)]
-        if "kube_node_status_capacity" in q and 'resource="cpu"' in q:
+        if "kube_node_status_allocatable" in q and 'resource="cpu"' in q:
             return [_sample({"node": "n1"}, 8)]
         return []
 
@@ -328,3 +328,32 @@ def test_adapters_format_as_of_from_eval_time(monkeypatch):
         assert k8s_explicit.overview(window_s=30)["as_of"] == "2023-11-14T22:16:40+00:00"
     finally:
         prom_mod.set_eval_time(None)
+
+
+def test_kubernetes_adapter_uses_allocatable_and_pending_or_vector_zero(monkeypatch):
+    seen_queries: list[str] = []
+
+    def resolver(q: str) -> list[dict]:
+        seen_queries.append(q)
+        if q.startswith("kube_node_info"):
+            return [_sample({"node": "n1"})]
+        if "kube_node_status_condition" in q:
+            return [_sample({"node": "n1"}, 1)]
+        if "kube_node_status_allocatable" in q and 'resource="cpu"' in q:
+            return [_sample({"node": "n1"}, 14)]
+        if "kube_node_status_allocatable" in q and 'resource="memory"' in q:
+            return [_sample({"node": "n1"}, 900)]
+        if "kube_node_status_capacity" in q:
+            return [_sample({"node": "n1"}, 16)]
+        if q == 'min_over_time((sum(kube_pod_status_phase{cluster="tcc-a",phase="Pending"}) or vector(0))[30s:15s])':
+            return [_sample({}, 0)]
+        return []
+
+    _mock_prometheus(monkeypatch, resolver)
+    ov = KubernetesAdapter("tcc-a").overview(window_s=30)
+
+    assert ov["data"]["cpu"]["capacity"] == 14.0
+    assert ov["data"]["memory"]["capacity"] == 900.0
+    assert ov["data"]["window_sustained"]["pending_min"] == 0
+    assert 'min_over_time((sum(kube_pod_status_phase{cluster="tcc-a",phase="Pending"}) or vector(0))[30s:15s])' in seen_queries
+    assert not any("kube_node_status_capacity" in q for q in seen_queries)

@@ -174,7 +174,7 @@ def test_validate_diagnosis_validates_node_scope_against_adapter_nodes(monkeypat
         ],
         "summary": "Unknown node.",
     }
-    with pytest.raises(ValueError, match="unknown node 'kwok-node-99' for cluster 'tcc-a'.*kwok-node-1"):
+    with pytest.raises(ValueError, match="unknown node 'kwok-node-99' for cluster 'tcc-a'.*kwok-node-1.*kwok-node-2"):
         validate_diagnosis(bad_node, supported_by_cluster=supported)
 
 

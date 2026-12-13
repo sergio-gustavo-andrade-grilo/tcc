@@ -26,9 +26,9 @@ def _install_mock_prometheus(monkeypatch):
             return [_sample({"node": "kwok-node-1"}, 1)]
         if q.startswith("kube_node_spec_unschedulable"):
             return [_sample({"node": "kwok-node-1"}, 0)]
-        if "kube_node_status_capacity" in q and 'resource="cpu"' in q:
+        if "kube_node_status_allocatable" in q and 'resource="cpu"' in q:
             return [_sample({"node": "kwok-node-1"}, 32)]
-        if "kube_node_status_capacity" in q and 'resource="memory"' in q:
+        if "kube_node_status_allocatable" in q and 'resource="memory"' in q:
             return [_sample({"node": "kwok-node-1"}, 256 * 1024**3)]
         if "kube_pod_container_resource_requests" in q and 'resource="cpu"' in q:
             return [_sample({"node": "kwok-node-1"}, 26)]

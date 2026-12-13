@@ -89,15 +89,17 @@ class KubernetesAdapter(ClusterAdapter):
                        if "node" in s["labels"])
         ready = self._by_node(f'kube_node_status_condition{{{c},condition="Ready",status="true"}}')
         unsched = self._by_node(f"kube_node_spec_unschedulable{{{c}}}")
-        cpu_cap = self._by_node(f'kube_node_status_capacity{{{c},resource="cpu"}}')
-        mem_cap = self._by_node(f'kube_node_status_capacity{{{c},resource="memory"}}')
+        cpu_cap = self._by_node(f'kube_node_status_allocatable{{{c},resource="cpu"}}')
+        mem_cap = self._by_node(f'kube_node_status_allocatable{{{c},resource="memory"}}')
         cpu_req = self._by_node(f'sum by (node) (kube_pod_container_resource_requests{{{c},resource="cpu"}})')
         mem_req = self._by_node(f'sum by (node) (kube_pod_container_resource_requests{{{c},resource="memory"}})')
         cpu_use = self._by_node(f"sum by (node) (rate(container_cpu_usage_seconds_total{{{c}}}[{w}]))")
         mem_use = self._by_node(f"sum by (node) (container_memory_working_set_bytes{{{c}}})")
 
         # Window-sustained minimum pending pods (avoids transient scheduling bursts)
-        pending_min = _scalar(f'min_over_time(sum(kube_pod_status_phase{{{c},phase="Pending"}})[{w}:15s])')
+        pending_min = _scalar(
+            f'min_over_time((sum(kube_pod_status_phase{{{c},phase="Pending"}}) or vector(0))[{w}:15s])'
+        )
 
         missing: list[str] = []
         if names and not cpu_cap:
