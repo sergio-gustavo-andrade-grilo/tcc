@@ -380,7 +380,10 @@ def test_run_evaluation_logs_seed_and_shuffles_per_repeat(monkeypatch, tmp_path)
     monkeypatch.setattr(
         run_eval_mod,
         "run_deterministic",
-        lambda clusters=None, window_s=300: DiagnosisReport(findings=[], summary="ok"),
+        lambda clusters=None, window_s=300: DiagnosisReport(
+            cross_cluster_summary="All clusters healthy.",
+            findings=[],
+        ),
     )
     monkeypatch.setattr(
         "sys.argv",
@@ -404,6 +407,7 @@ def test_run_evaluation_logs_seed_and_shuffles_per_repeat(monkeypatch, tmp_path)
     records = [json.loads(line) for line in out_path.read_text(encoding="utf-8").splitlines()]
     assert len(records) == len(holdout_scenarios) * 2
     assert len(holdout_scenarios) == 6
+    assert all(r["status"] == "ok" for r in records)
     assert all(r["seed"] == 123 for r in records)
     assert all(isinstance(r.get("thresholds_hash"), str) and len(r["thresholds_hash"]) == 64 for r in records)
     r1_order = [r["scenario"] for r in records if r["repeat"] == 1]

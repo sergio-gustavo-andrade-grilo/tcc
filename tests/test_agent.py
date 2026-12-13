@@ -99,25 +99,22 @@ def _assert_contract(outcome: dict) -> None:
 
 def test_system_prompt_formats_thresholds_and_cluster_scope():
     assert "inspect ONLY those clusters" in SYSTEM_PROMPT
-    assert "max_node_idle" in SYSTEM_PROMPT
-    assert "ALWAYS call `list_nodes`" in SYSTEM_PROMPT
+    assert "run_rule_checks" in SYSTEM_PROMPT
+    assert "get_cluster_overview" in SYSTEM_PROMPT
+    assert "list_nodes" in SYSTEM_PROMPT
+    assert "override" in SYSTEM_PROMPT
+    assert "observations" in SYSTEM_PROMPT
+    assert "explanation" in SYSTEM_PROMPT
+    assert "cross_cluster_summary" in SYSTEM_PROMPT
     assert "1500" in SYSTEM_PROMPT
-    assert "probable root cause" in SYSTEM_PROMPT
-    assert "without listing internal classification names" in SYSTEM_PROMPT
-    assert "never report missing effective-usage series in Slurm as a problem" in SYSTEM_PROMPT
-    assert "max_node_free_cpu_cores" in SYSTEM_PROMPT
-    assert "max_node_free_mem_bytes" in SYSTEM_PROMPT
-    assert "`stranded_capacity` is in `supported_diagnoses`" in SYSTEM_PROMPT
-    assert "Pre-Submission Verification" in SYSTEM_PROMPT
-    assert "explicitly check every condition and numeric threshold" in SYSTEM_PROMPT
-    assert "regardless of `pending_min`" in SYSTEM_PROMPT
-    assert "do NOT require pending jobs for `capacity_unavailable`" in SYSTEM_PROMPT
-    custom = build_system_prompt(
-        Thresholds(over_provisioned_alloc_min=0.80, pressure_alloc_min=0.90, stranded_alloc_max=0.75)
-    )
-    assert "0.80" in custom
-    assert "0.90" in custom
-    assert "0.75" in custom
+    assert "never report missing effective-usage series in Slurm" in SYSTEM_PROMPT
+
+    for threshold_literal in ("0.70", "0.25", "0.85", "0.95", "0.80"):
+        assert threshold_literal not in SYSTEM_PROMPT
+
+    prompt_with_thresholds = build_system_prompt(Thresholds(over_provisioned_alloc_min=0.80))
+    assert "0.80" not in prompt_with_thresholds
+    assert "run_rule_checks" in prompt_with_thresholds
 
 
 def test_agent_loop_with_real_tools_and_submit_diagnosis(monkeypatch):
@@ -141,9 +138,10 @@ def test_agent_loop_with_real_tools_and_submit_diagnosis(monkeypatch):
                                 "resource": "kwok-node-1",
                                 "classification": "over_provisioned",
                                 "evidence": {"cpu_allocated_ratio": 0.8125, "cpu_utilization": 0.0312},
+                                "explanation": "Node kwok-node-1 reserves 0.8125 CPU while actual utilization is 0.0312.",
                             }
                         ],
-                        "summary": "Node kwok-node-1 in tcc-a is over-provisioned.",
+                        "cross_cluster_summary": "Node kwok-node-1 in tcc-a is over-provisioned.",
                     },
                 )
             ],
@@ -188,9 +186,10 @@ def test_agent_separate_no_tool_and_validation_retry_flags(monkeypatch):
                                 "resource": "compute-1",
                                 "classification": "over_provisioned",
                                 "evidence": {"cpu_allocated_ratio": 0.8},
+                                "explanation": "Compute node compute-1 shows high allocation ratio.",
                             }
                         ],
-                        "summary": "Invalid Slurm classification.",
+                        "cross_cluster_summary": "Invalid Slurm classification.",
                     },
                 )
             ],
@@ -203,7 +202,7 @@ def test_agent_separate_no_tool_and_validation_retry_flags(monkeypatch):
                 _tool_call(
                     "3",
                     "submit_diagnosis",
-                    {"findings": [], "summary": "Cluster hpc-1 is healthy."},
+                    {"findings": [], "cross_cluster_summary": "Cluster hpc-1 is healthy."},
                 )
             ],
         },
@@ -222,28 +221,7 @@ def test_agent_self_corrects_invalid_node_resource_on_retry(monkeypatch):
     _install_mock_prometheus(monkeypatch)
     llm = ScriptedLLM([
         {"role": "assistant", "content": None, "tool_calls": [_tool_call("1", "list_clusters", {})]},
-        {
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [
-                _tool_call(
-                    "2",
-                    "submit_diagnosis",
-                    {
-                        "findings": [
-                            {
-                                "cluster": "tcc-a",
-                                "scope": "node",
-                                "resource": "kwok-node-99",
-                                "classification": "over_provisioned",
-                                "evidence": {"cpu_allocated_ratio": 0.8125, "cpu_utilization": 0.0312},
-                            }
-                        ],
-                        "summary": "Node kwok-node-99 is over-provisioned.",
-                    },
-                )
-            ],
-        },
+        {"role": "assistant", "content": None, "tool_calls": [_tool_call("2", "list_nodes", {"cluster": "tcc-a", "window_s": 30})]},
         {
             "role": "assistant",
             "content": None,
@@ -256,12 +234,36 @@ def test_agent_self_corrects_invalid_node_resource_on_retry(monkeypatch):
                             {
                                 "cluster": "tcc-a",
                                 "scope": "node",
+                                "resource": "kwok-node-99",
+                                "classification": "over_provisioned",
+                                "evidence": {"cpu_allocated_ratio": 0.8125, "cpu_utilization": 0.0312},
+                                "explanation": "Node kwok-node-99 reserves 0.8125 CPU with 0.0312 utilization.",
+                            }
+                        ],
+                        "cross_cluster_summary": "Node kwok-node-99 is over-provisioned.",
+                    },
+                )
+            ],
+        },
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                _tool_call(
+                    "4",
+                    "submit_diagnosis",
+                    {
+                        "findings": [
+                            {
+                                "cluster": "tcc-a",
+                                "scope": "node",
                                 "resource": "kwok-node-1",
                                 "classification": "over_provisioned",
                                 "evidence": {"cpu_allocated_ratio": 0.8125, "cpu_utilization": 0.0312},
+                                "explanation": "Node kwok-node-1 reserves 0.8125 CPU with 0.0312 utilization.",
                             }
                         ],
-                        "summary": "Node kwok-node-1 is over-provisioned.",
+                        "cross_cluster_summary": "Node kwok-node-1 is over-provisioned.",
                     },
                 )
             ],
@@ -271,9 +273,127 @@ def test_agent_self_corrects_invalid_node_resource_on_retry(monkeypatch):
     outcome = run_agent("Inspect tcc-a.", llm)
     _assert_contract(outcome)
     assert outcome["error"] is None
-    assert outcome["steps"] == 3
+    assert outcome["steps"] == 4
     assert outcome["diagnosis"]["findings"][0]["resource"] == "kwok-node-1"
-    assert "unknown node 'kwok-node-99'" in outcome["trace"][1]["result"]
+    assert "unknown node 'kwok-node-99'" in outcome["trace"][2]["result"]
+    assert outcome["trace"][3]["result"] == "accepted"
+
+
+def test_agent_self_corrects_after_recommendation_rejection(monkeypatch):
+    _install_mock_prometheus(monkeypatch)
+    llm = ScriptedLLM([
+        {"role": "assistant", "content": None, "tool_calls": [_tool_call("1", "run_rule_checks", {"cluster": "tcc-a", "window_s": 30})]},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                _tool_call(
+                    "2",
+                    "submit_diagnosis",
+                    {
+                        "cross_cluster_summary": "Node kwok-node-1 is over-provisioned; we recommend reducing CPU requests.",
+                        "findings": [
+                            {
+                                "cluster": "tcc-a",
+                                "scope": "node",
+                                "resource": "kwok-node-1",
+                                "classification": "over_provisioned",
+                                "evidence": {"cpu_allocated_ratio": 0.8125, "cpu_utilization": 0.0312},
+                                "explanation": "Node kwok-node-1 reserves 0.8125 CPU while using 0.0312.",
+                            }
+                        ],
+                    },
+                )
+            ],
+        },
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                _tool_call(
+                    "3",
+                    "submit_diagnosis",
+                    {
+                        "cross_cluster_summary": "Cluster tcc-a has node kwok-node-1 over-provisioned based on reservation vs usage.",
+                        "findings": [
+                            {
+                                "cluster": "tcc-a",
+                                "scope": "node",
+                                "resource": "kwok-node-1",
+                                "classification": "over_provisioned",
+                                "evidence": {"cpu_allocated_ratio": 0.8125, "cpu_utilization": 0.0312},
+                                "explanation": "Node kwok-node-1 reserves 0.8125 CPU while actual utilization is 0.0312.",
+                            }
+                        ],
+                    },
+                )
+            ],
+        },
+    ])
+
+    outcome = run_agent("Inspect tcc-a.", llm)
+    _assert_contract(outcome)
+    assert outcome["error"] is None
+    assert "prescriptive recommendation" in outcome["trace"][1]["result"]
+    assert outcome["trace"][2]["result"] == "accepted"
+
+
+def test_agent_self_corrects_after_ungrounded_number_rejection(monkeypatch):
+    _install_mock_prometheus(monkeypatch)
+    llm = ScriptedLLM([
+        {"role": "assistant", "content": None, "tool_calls": [_tool_call("1", "run_rule_checks", {"cluster": "tcc-a", "window_s": 30})]},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                _tool_call(
+                    "2",
+                    "submit_diagnosis",
+                    {
+                        "cross_cluster_summary": "Cluster tcc-a has an over-provisioned node.",
+                        "findings": [
+                            {
+                                "cluster": "tcc-a",
+                                "scope": "node",
+                                "resource": "kwok-node-1",
+                                "classification": "over_provisioned",
+                                "evidence": {"cpu_allocated_ratio": 0.8125, "cpu_utilization": 0.0312},
+                                "explanation": "Node kwok-node-1 reserves 99.9% CPU with minimal utilization.",
+                            }
+                        ],
+                    },
+                )
+            ],
+        },
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                _tool_call(
+                    "3",
+                    "submit_diagnosis",
+                    {
+                        "cross_cluster_summary": "Cluster tcc-a has node kwok-node-1 reserving 81.25% CPU while using 3.12%.",
+                        "findings": [
+                            {
+                                "cluster": "tcc-a",
+                                "scope": "node",
+                                "resource": "kwok-node-1",
+                                "classification": "over_provisioned",
+                                "evidence": {"cpu_allocated_ratio": 0.8125, "cpu_utilization": 0.0312},
+                                "explanation": "Node kwok-node-1 reserves 81.25% CPU while utilization is 3.12%.",
+                            }
+                        ],
+                    },
+                )
+            ],
+        },
+    ])
+
+    outcome = run_agent("Inspect tcc-a.", llm)
+    _assert_contract(outcome)
+    assert outcome["error"] is None
+    assert "99.9%" in outcome["trace"][1]["result"]
     assert outcome["trace"][2]["result"] == "accepted"
 
 
@@ -290,9 +410,10 @@ def test_agent_fails_after_second_invalid_submit_diagnosis(monkeypatch):
                     "resource": "compute-1",
                     "classification": "over_provisioned",
                     "evidence": {},
+                    "explanation": "Node compute-1 is over-provisioned.",
                 }
             ],
-            "summary": "Invalid.",
+            "cross_cluster_summary": "Invalid Slurm finding.",
         },
     )
     llm = ScriptedLLM([
@@ -327,9 +448,10 @@ def test_agent_validation_feedback_strips_pydantic_doc_urls(monkeypatch):
                                         "resource": "hpc-1",
                                         "classification": "capacity_pressure",
                                         "evidence": {"pending_min": 1},
+                                        "explanation": "Cluster has pending workloads.",
                                     }
                                 ],
-                                "summary": "Missing cluster field.",
+                                "cross_cluster_summary": "Missing cluster field.",
                             },
                         )
                     ],
@@ -341,7 +463,7 @@ def test_agent_validation_feedback_strips_pydantic_doc_urls(monkeypatch):
                         _tool_call(
                             "2",
                             "submit_diagnosis",
-                            {"findings": [], "summary": "Cluster hpc-1 is healthy."},
+                            {"findings": [], "cross_cluster_summary": "Cluster hpc-1 is healthy."},
                         )
                     ],
                 },
@@ -395,7 +517,7 @@ def test_agent_stops_at_max_steps(monkeypatch):
 
 
 def test_format_diagnosis_report_and_cli_main(monkeypatch, tmp_path, capsys):
-    healthy = format_diagnosis_report({"findings": [], "summary": "All clusters operating normally."})
+    healthy = format_diagnosis_report({"findings": [], "cross_cluster_summary": "All clusters operating normally."})
     assert "Diagnostic Report" in healthy
     assert "All clusters operating normally." in healthy
     assert "No sustained anomalies detected." in healthy
@@ -408,11 +530,21 @@ def test_format_diagnosis_report_and_cli_main(monkeypatch, tmp_path, capsys):
                 "resource": "kwok-node-1",
                 "classification": "over_provisioned",
                 "evidence": {"cpu_allocated_ratio": 0.8125, "cpu_utilization": 0.0312},
+                "explanation": "Node kwok-node-1 reserves 0.8125 CPU with 0.0312 utilization.",
             }
         ],
-        "summary": "Node kwok-node-1 has high CPU reservation with low actual utilization.",
+        "observations": [
+            {
+                "cluster": "tcc-a",
+                "text": "Cluster tcc-a reported 4 failed workloads.",
+                "evidence": {"failed": 4},
+            }
+        ],
+        "cross_cluster_summary": "Node kwok-node-1 has high CPU reservation with low actual utilization.",
     })
     assert "[tcc-a] over_provisioned (node=kwok-node-1)" in anomalous
+    assert "Explanation: Node kwok-node-1 reserves 0.8125 CPU" in anomalous
+    assert "Observations (1):" in anomalous
     assert "cpu_allocated_ratio=0.8125" in anomalous
     assert "TP=" not in anomalous and "FP=" not in anomalous and "FN=" not in anomalous
 
@@ -423,7 +555,7 @@ def test_format_diagnosis_report_and_cli_main(monkeypatch, tmp_path, capsys):
             "role": "assistant",
             "content": None,
             "tool_calls": [
-                _tool_call("2", "submit_diagnosis", {"findings": [], "summary": "Both tcc-a and hpc-1 inspected."})
+                _tool_call("2", "submit_diagnosis", {"findings": [], "cross_cluster_summary": "Both tcc-a and hpc-1 inspected."})
             ],
         },
     ])

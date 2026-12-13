@@ -6,27 +6,24 @@ from pydantic import ValidationError
 
 from tcc.llm import LLMClient, LLMError
 from tcc.runlog import append_record, reproducibility_metadata
-from tcc.schema import Thresholds
+from tcc.schema import ORCHESTRATOR_DIAGNOSES, Thresholds
 from tcc.tools import TOOLS, run_tool, validate_diagnosis
 
 
 def build_system_prompt(thresholds: Thresholds = Thresholds()) -> str:
-    t = thresholds
-    return f"""You are a multi-cluster infrastructure diagnostic agent. If the task specifies particular cluster(s), inspect ONLY those clusters; otherwise, inspect all active clusters returned by `list_clusters`. Submit your final structured diagnosis via `submit_diagnosis`.
+    del thresholds  # Thresholds are evaluated inside run_rule_checks, not hardcoded in the prompt.
+    return """You are a multi-cluster infrastructure diagnostic agent. If the task specifies particular cluster(s), inspect ONLY those clusters; otherwise, inspect all active clusters returned by `list_clusters`. Submit your final structured diagnosis via `submit_diagnosis`.
 
-Rules:
-1. Grounding: Use ONLY numbers returned by the tools. Never invent values, nodes, or clusters. Do not emit remediation recommendations.
-2. Scope & Supported Diagnoses: Only emit classifications listed in each cluster's `supported_diagnoses` field. Do not emit `over_provisioned` or `under_provisioned` when `usage` is in `data_quality.missing_series`.
-3. Node-Level Inspection: Whenever a cluster's `supported_diagnoses` includes node-scoped classifications (`over_provisioned`, `under_provisioned`), OR when there are pending workloads (`workloads_by_state.pending > 0` or `unschedulable_pods > 0`) and `stranded_capacity` is in `supported_diagnoses`, ALWAYS call `list_nodes` for that cluster even if cluster-level averages appear healthy.
-4. Window Persistence: Anomalies must hold across the evaluation window (`window_sustained`), not just instantaneously.
-5. Classification Criteria:
-   - `over_provisioned` (scope="node", Kubernetes only): `cpu_allocated_ratio >= {t.over_provisioned_alloc_min:.2f}` AND `cpu_utilization < {t.over_provisioned_util_max:.2f}`.
-   - `under_provisioned` (scope="node", Kubernetes only): `cpu_utilization >= {t.under_provisioned_util_min:.2f}` (or `mem_utilization >= {t.under_provisioned_util_min:.2f}`).
-   - `capacity_pressure` (scope="cluster"): sustained `window_sustained.pending_min >= {t.pending_min_count}` AND `cpu.allocated_ratio >= {t.pressure_alloc_min:.2f}` (using `window_sustained.cpu_allocated_ratio_min >= {t.pressure_alloc_min:.2f}` when present) AND no unavailable or draining nodes (`window_sustained.unavailable_or_draining_nodes_min < {t.unavailable_nodes_min_count}` when present). Mutually exclusive with `stranded_capacity`.
-   - `stranded_capacity` (scope="cluster"): sustained `window_sustained.pending_min >= {t.pending_min_count}` ONLY when `cpu.allocated_ratio < {t.stranded_alloc_max:.2f}` AND `cpu.idle > 0` (known, not null) AND no unavailable or draining nodes (`window_sustained.unavailable_or_draining_nodes_min < {t.unavailable_nodes_min_count}` when present). In Kubernetes, this occurs when there are pending pods (`workloads_by_state.pending > 0` or `unschedulable_pods > 0`), the cluster has sufficient aggregate free capacity, yet no single ready node has enough contiguous free capacity (`cpu.max_node_free_cpu_cores` / `memory.max_node_free_mem_bytes`) to schedule the workload. Mutually exclusive with `capacity_pressure`: never classify as `stranded_capacity` if `cpu.allocated_ratio >= {t.pressure_alloc_min:.2f}`, even if `cpu.idle > 0`. Report `cpu.idle` and `cpu.max_node_idle` (plus `max_node_free_cpu_cores` / `max_node_free_mem_bytes` when present) in `evidence` as diagnostic context.
-   - `capacity_unavailable` (scope="cluster", Slurm only): triggers whenever `window_sustained.unavailable_or_draining_nodes_min >= {t.unavailable_nodes_min_count}` (or `nodes_by_state.unavailable + nodes_by_state.draining >= {t.unavailable_nodes_min_count}` sustained) regardless of `pending_min` (do NOT require pending jobs for `capacity_unavailable`, even when `pending_min == 0`).
-6. Pre-Submission Verification: Before calling `submit_diagnosis`, explicitly check every condition and numeric threshold of all 5 supported anomaly classifications (`over_provisioned`, `under_provisioned`, `capacity_pressure`, `stranded_capacity`, `capacity_unavailable`) against the exact values returned by the tools for each inspected cluster and ready node (e.g., verify both `cpu_utilization >= {t.under_provisioned_util_min:.2f}` OR `mem_utilization >= {t.under_provisioned_util_min:.2f}`, and all compound conditions separating `capacity_pressure`, `stranded_capacity`, and `capacity_unavailable`). Do not omit a finding when its criteria are met, and do not emit one when any required condition fails.
-7. Output: Emit ONLY anomalies in `findings` (or `findings: []` if no anomaly criteria are met). Write `summary` (up to 1500 characters) in clear, direct natural language for an infrastructure engineer explaining: (a) the status of each inspected cluster, (b) detected anomalies and affected resources, and (c) the probable root cause grounded in observed metrics (such as `utilization_vs_allocation_ratio`, `min_node_cpu_allocated`/`max_node_cpu_allocated`), node states, and queue/pending signals (`pending_reasons`, `unschedulable_pods`) — without suggesting remediation actions. When a cluster is healthy, describe its state plainly without listing internal classification names (such as `over_provisioned` or `stranded_capacity`), and never report missing effective-usage series in Slurm as a problem or anomaly (Slurm exposes resource allocation rather than effective usage). Finish by calling `submit_diagnosis`."""
+Workflow & Rules:
+1. Discover & Run Rule Checks: Call `list_clusters` to discover active clusters and their `supported_diagnoses`, then call `run_rule_checks(cluster, window_s)` for each inspected cluster to evaluate deterministic candidate rules for its supported classifications.
+2. Verify & Override with Telemetry: Inspect raw telemetry using `get_cluster_overview` and `list_nodes` (especially when node-scoped diagnoses are supported or pending workloads exist) to confirm or discard each candidate returned by `run_rule_checks`. Check `window_sustained` persistence, `data_quality.missing_series`, node states, and resource allocation/utilization/free-capacity signals. You may override `run_rule_checks` (confirming an omitted anomaly or discarding a false positive) whenever the underlying telemetry evidence shows another cause.
+3. Out-of-Taxonomy Observations: Record real operational anomalies outside the 5 classification types (`over_provisioned`, `under_provisioned`, `capacity_pressure`, `stranded_capacity`, `capacity_unavailable`) in `observations` (with `cluster`, `text`, and `evidence`), such as failed workload bursts, cordoned/unschedulable nodes, or unexpected missing telemetry. Note that Slurm natively exposes resource allocation rather than effective usage, so never report missing effective-usage series in Slurm as an anomaly or observation.
+4. Grounded Explanations & Cross-Cluster Synthesis:
+   - Emit ONLY confirmed anomalies in `findings` (or `findings: []` when no anomaly criteria are met).
+   - For each finding, write a concise `explanation` (1 to 3 factual sentences) explaining the observed cause grounded in `evidence`.
+   - Write `cross_cluster_summary` (up to 1500 characters) synthesizing the comparative state across all inspected clusters, detected anomalies, affected resources, observations, and evidence-based causes. When a cluster is healthy, describe its state plainly without listing internal classification names.
+   - Cite ONLY numbers explicitly returned by the diagnostic tools (`run_rule_checks`, `get_cluster_overview`, `list_nodes`, `list_clusters`). Never invent or extrapolate numbers.
+   - Never emit remediation recommendations or prescriptive advice (no "recommend", "suggest", "advise", "should increase/scale/drain/...", etc.). Report only observed facts and causes, and finish by calling `submit_diagnosis`."""
 
 
 SYSTEM_PROMPT = build_system_prompt(Thresholds())
@@ -80,6 +77,11 @@ def _record_observed_diagnoses(observed: dict[str, list[str]], tool_name: str, r
         supported = (payload.get("data") or {}).get("supported_diagnoses")
         if isinstance(cid, str) and isinstance(supported, list):
             observed[cid] = supported
+    elif tool_name == "run_rule_checks":
+        cid = payload.get("cluster")
+        orch = (payload.get("data") or {}).get("orchestrator")
+        if isinstance(cid, str) and orch in ORCHESTRATOR_DIAGNOSES:
+            observed[cid] = ORCHESTRATOR_DIAGNOSES[orch]
 
 
 def run_agent(
@@ -95,6 +97,7 @@ def run_agent(
     trace: list[dict] = []
     stats_list: list[dict] = []
     observed_diagnoses: dict[str, list[str]] = {}
+    tool_outputs: list[dict | str] = []
     no_tool_retried = False
     validation_retried = False
 
@@ -136,12 +139,13 @@ def run_agent(
                     report = validate_diagnosis(
                         parsed,
                         supported_by_cluster=observed_diagnoses or None,
+                        tool_outputs=tool_outputs,
                     )
                     diagnosis_dict = report.model_dump()
                     trace.append({"tool": name, "arguments": diagnosis_dict, "result": "accepted"})
                     return _outcome(
                         diagnosis_dict,
-                        diagnosis_dict["summary"],
+                        diagnosis_dict["cross_cluster_summary"],
                         step + 1,
                         trace,
                         stats_list,
@@ -171,6 +175,10 @@ def run_agent(
                 args = None
                 result = json.dumps({"error": "arguments are not valid JSON"})
             _record_observed_diagnoses(observed_diagnoses, name, result)
+            try:
+                tool_outputs.append(json.loads(result))
+            except (TypeError, ValueError):
+                tool_outputs.append(result)
             trace.append({"tool": name, "arguments": args, "result": result})
             messages.append({"role": "tool", "tool_call_id": call_id, "content": result})
 
@@ -179,11 +187,16 @@ def run_agent(
 
 def format_diagnosis_report(diagnosis: dict) -> str:
     """Format a validated DiagnosisReport dictionary for terminal output."""
+    summary_text = (
+        diagnosis.get("cross_cluster_summary")
+        or diagnosis.get("summary")
+        or "(empty summary)"
+    )
     lines = [
         "=== Diagnostic Report ===",
         "",
         "Summary:",
-        diagnosis.get("summary") or "(empty summary)",
+        summary_text,
         "",
     ]
     findings = diagnosis.get("findings") or []
@@ -196,11 +209,20 @@ def format_diagnosis_report(diagnosis: dict) -> str:
             scope = finding.get("scope", "unknown")
             resource = finding.get("resource", "unknown")
             classification = finding.get("classification", "unknown")
+            explanation = finding.get("explanation")
             evidence = finding.get("evidence") or {}
             lines.append(f"  {idx}. [{cluster}] {classification} ({scope}={resource})")
+            if explanation:
+                lines.append(f"     Explanation: {explanation}")
             if evidence:
                 ev_str = ", ".join(f"{k}={v}" for k, v in evidence.items())
                 lines.append(f"     Evidence: {ev_str}")
+    observations = diagnosis.get("observations") or []
+    if observations:
+        lines.append("")
+        lines.append(f"Observations ({len(observations)}):")
+        for idx, obs in enumerate(observations, start=1):
+            lines.append(f"  {idx}. [{obs.get('cluster', 'unknown')}] {obs.get('text', '')}")
     return "\n".join(lines)
 
 

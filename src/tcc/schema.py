@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 @dataclass(frozen=True)
@@ -69,6 +69,23 @@ ORCHESTRATOR_DIAGNOSES: dict[str, list[DiagnosisClassification]] = {
 }
 
 
+class Observation(BaseModel):
+    cluster: str = Field(..., description="Cluster identifier (e.g. 'tcc-a', 'hpc-1').")
+    text: str = Field(
+        ...,
+        min_length=10,
+        max_length=600,
+        description=(
+            "Factual observation of a real anomaly outside the 5 classification types "
+            "(e.g., failed workload bursts, cordoned nodes, missing telemetry), without remediation recommendations."
+        ),
+    )
+    evidence: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Exact metric values or counts copied from tool outputs supporting the observation.",
+    )
+
+
 class Finding(BaseModel):
     cluster: str = Field(..., description="Cluster identifier (e.g. 'tcc-a', 'hpc-1').")
     scope: Literal["cluster", "node"] = Field(..., description="Whether the finding applies to the whole cluster or a specific node.")
@@ -81,23 +98,51 @@ class Finding(BaseModel):
             "nulls, or nested objects/lists copied directly from tool outputs (e.g. window_sustained, nodes_by_state)."
         ),
     )
+    explanation: str = Field(
+        ...,
+        min_length=10,
+        max_length=600,
+        description=(
+            "1 to 3 factual sentences explaining the root cause based on tool evidence, "
+            "without remediation recommendations."
+        ),
+    )
 
 
 class DiagnosisReport(BaseModel):
-    summary: str = Field(
+    cross_cluster_summary: str = Field(
         ...,
-        min_length=1,
+        min_length=10,
         max_length=1500,
         description=(
-            "Detailed factual diagnostic summary for an operator covering each inspected cluster, "
-            "detected anomalies and affected resources, and evidence-based root cause without "
-            "remediation recommendations."
+            "Comparative factual diagnostic synthesis across all inspected clusters, covering detected "
+            "anomalies, affected resources, observations outside the 5 classes, and evidence-based root "
+            "causes without remediation recommendations."
         ),
+    )
+    summary: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=1500,
+        description="Optional summary alias; populated automatically from cross_cluster_summary when omitted.",
     )
     findings: list[Finding] = Field(
         default_factory=list,
         description="List of detected anomalies. Empty list if all clusters are healthy.",
     )
+    observations: list[Observation] = Field(
+        default_factory=list,
+        description=(
+            "Real anomalies or operational conditions outside the 5 classification types "
+            "(e.g., failed workload bursts, cordoned nodes, missing telemetry)."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _sync_summary(self) -> "DiagnosisReport":
+        if self.summary is None:
+            self.summary = self.cross_cluster_summary
+        return self
 
 
 def envelope(

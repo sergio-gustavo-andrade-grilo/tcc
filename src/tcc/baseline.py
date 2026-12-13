@@ -46,6 +46,10 @@ def analyze_cluster(
                             "cpu_allocated_ratio": cpu_alloc,
                             "cpu_utilization": cpu_util,
                         },
+                        explanation=(
+                            f"Node {node['id']} has cpu_allocated_ratio={cpu_alloc} "
+                            f"with low cpu_utilization={cpu_util}."
+                        ),
                     )
                 )
 
@@ -63,6 +67,10 @@ def analyze_cluster(
                             "cpu_utilization": cpu_util,
                             "mem_utilization": mem_util,
                         },
+                        explanation=(
+                            f"Node {node['id']} exhibits sustained high utilization "
+                            f"(cpu_utilization={cpu_util}, mem_utilization={mem_util})."
+                        ),
                     )
                 )
 
@@ -81,6 +89,10 @@ def analyze_cluster(
                     "unavailable_or_draining_nodes_min": unavail_min,
                     "nodes_by_state": str(data["nodes_by_state"]),
                 },
+                explanation=(
+                    f"Cluster {cluster} has sustained unavailable_or_draining_nodes_min={unavail_min} "
+                    f"(nodes_by_state={data['nodes_by_state']})."
+                ),
             )
         )
 
@@ -110,6 +122,10 @@ def analyze_cluster(
                         "cpu_allocated_ratio": alloc_ratio,
                         "cpu_allocated_ratio_min": alloc_min,
                     },
+                    explanation=(
+                        f"Cluster {cluster} has sustained pending_min={pending_min} with "
+                        f"cpu_allocated_ratio={alloc_ratio} (cpu_allocated_ratio_min={alloc_min})."
+                    ),
                 )
             )
         elif "stranded_capacity" in supported and alloc_ratio < thresholds.stranded_alloc_max:
@@ -128,6 +144,10 @@ def analyze_cluster(
                             "cpu_idle": idle_total,
                             "max_node_idle": max_idle,
                         },
+                        explanation=(
+                            f"Cluster {cluster} has pending_min={pending_min} despite cpu_idle={idle_total} "
+                            f"(cpu_allocated_ratio={alloc_ratio}, max_node_idle={max_idle})."
+                        ),
                     )
                 )
 
@@ -156,4 +176,5 @@ def run_deterministic(
     all_findings: list[Finding] = []
     for cid in target_clusters:
         all_findings.extend(analyze_cluster(cid, window_s=window_s, thresholds=thresholds))
-    return DiagnosisReport(findings=all_findings, summary=_format_summary(all_findings))
+    summary = _format_summary(all_findings)
+    return DiagnosisReport(cross_cluster_summary=summary, summary=summary, findings=all_findings)

@@ -1,0 +1,170 @@
+"""Numeric extraction and grounding verification shared by validation and evaluation."""
+import json
+import math
+import re
+from typing import Any
+
+_NUMBER_RE = re.compile(r"(?<![A-Za-z0-9_.-])(-?\d+(?:\.\d+)?)(?![A-Za-z0-9_-]|\.\d)(%?)")
+
+
+def extract_numbers_with_precision(value: Any) -> list[tuple[float, bool, int | None]]:
+    """Recursively extract (number, is_percent, decimal_places) from nested dicts, lists, scalars, and strings."""
+    found: list[tuple[float, bool, int | None]] = []
+    if isinstance(value, bool) or value is None:
+        return found
+    if isinstance(value, (int, float)):
+        num = float(value)
+        if math.isfinite(num):
+            found.append((num, False, None))
+        return found
+    if isinstance(value, str):
+        for match in _NUMBER_RE.finditer(value):
+            raw_num = match.group(1)
+            decimals = len(raw_num.split(".", 1)[1]) if "." in raw_num else 0
+            found.append((float(raw_num), bool(match.group(2)), decimals))
+        return found
+    if isinstance(value, dict):
+        for item in value.values():
+            found.extend(extract_numbers_with_precision(item))
+        return found
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            found.extend(extract_numbers_with_precision(item))
+    return found
+
+
+def extract_numbers_recursive(value: Any) -> list[tuple[float, bool]]:
+    """Recursively extract (number, is_percent) pairs from nested dicts, lists, scalars, and strings."""
+    return [(num, is_pct) for num, is_pct, _ in extract_numbers_with_precision(value)]
+
+
+def _extract_raw_numbers_from_text(text: str) -> list[tuple[str, float, bool, int]]:
+    """Extract (raw_token, value, is_percent, decimal_places) from free text."""
+    found: list[tuple[str, float, bool, int]] = []
+    for match in _NUMBER_RE.finditer(text):
+        raw_num = match.group(1)
+        pct = match.group(2)
+        decimals = len(raw_num.split(".", 1)[1]) if "." in raw_num else 0
+        found.append((f"{raw_num}{pct}", float(raw_num), bool(pct), decimals))
+    return found
+
+
+def extract_tool_numbers_from_outputs(tool_outputs: list[Any] | Any) -> list[float]:
+    """Collect all numeric values from arbitrary tool output payloads or JSON strings."""
+    items = tool_outputs if isinstance(tool_outputs, list) else [tool_outputs]
+    nums: list[float] = []
+    for raw_result in items:
+        payload: Any = raw_result
+        if isinstance(raw_result, str):
+            try:
+                payload = json.loads(raw_result)
+            except ValueError:
+                payload = raw_result
+        nums.extend(val for val, _ in extract_numbers_recursive(payload))
+    return nums
+
+
+def extract_tool_numbers(trace: list[dict]) -> list[float]:
+    """Collect all numeric values returned by diagnostic tools (excluding submit_diagnosis)."""
+    outputs = [
+        step.get("result")
+        for step in trace
+        if step.get("tool") != "submit_diagnosis"
+    ]
+    return extract_tool_numbers_from_outputs(outputs)
+
+
+def is_trivial_small_int(val: float, is_percent: bool, max_abs: int = 10) -> bool:
+    """Ignore small bare integers in prose so counts/rule numbers don't skew grounding."""
+    return not is_percent and val.is_integer() and abs(val) <= max_abs
+
+
+def is_number_grounded(
+    val: float,
+    is_percent: bool,
+    tool_nums: list[float],
+    decimals: int | None = None,
+) -> bool:
+    abs_tol = 1e-6
+    if decimals is not None and decimals > 0:
+        abs_tol = max(abs_tol, 0.5 * (10.0 ** (-decimals)) + 1e-9)
+    pct_abs_tol = 1e-6
+    if is_percent and decimals is not None:
+        pct_abs_tol = max(pct_abs_tol, 0.5 * (10.0 ** (-(decimals + 2))) + 1e-9)
+
+    for ref in tool_nums:
+        if math.isclose(val, ref, rel_tol=1e-2, abs_tol=abs_tol):
+            return True
+        if is_percent and (
+            math.isclose(val, ref, rel_tol=1e-2, abs_tol=abs_tol)
+            or math.isclose(val / 100.0, ref, rel_tol=1e-2, abs_tol=pct_abs_tol)
+        ):
+            return True
+    return False
+
+
+def find_ungrounded_numbers(
+    text: str,
+    tool_outputs: list[Any] | Any,
+    trivial_ints: frozenset[int] = frozenset({0, 1, 2, 3}),
+) -> list[str]:
+    """Return raw numeric tokens in text not supported by tool_outputs."""
+    tool_nums = extract_tool_numbers_from_outputs(tool_outputs)
+    ungrounded: list[str] = []
+    for raw_token, val, is_pct, decimals in _extract_raw_numbers_from_text(text):
+        if not is_pct and val.is_integer() and int(val) in trivial_ints:
+            continue
+        if not is_number_grounded(val, is_pct, tool_nums, decimals=decimals):
+            ungrounded.append(raw_token)
+    return ungrounded
+
+
+def check_numeric_grounding(record: dict) -> dict[str, Any]:
+    """Verify recursively whether numbers in summary and evidence appear in trace tool outputs."""
+    trace = record.get("trace") or []
+    tool_steps = [s for s in trace if s.get("tool") != "submit_diagnosis"]
+    if not tool_steps:
+        return {"grounded": 0, "total": 0, "rate": None, "ungrounded": []}
+
+    tool_nums = extract_tool_numbers(trace)
+
+    summary = record.get("summary") or record.get("cross_cluster_summary")
+    findings = record.get("predictions")
+    if summary is None or findings is None:
+        accepted = [
+            s for s in trace
+            if s.get("tool") == "submit_diagnosis" and s.get("result") == "accepted" and isinstance(s.get("arguments"), dict)
+        ]
+        if accepted:
+            args = accepted[-1]["arguments"]
+            if summary is None:
+                summary = args.get("summary") or args.get("cross_cluster_summary")
+            if findings is None:
+                findings = args.get("findings")
+
+    reported: list[tuple[float, bool, int | None]] = []
+    if summary:
+        reported.extend(
+            (val, is_pct, decimals)
+            for val, is_pct, decimals in extract_numbers_with_precision(summary)
+            if not is_trivial_small_int(val, is_pct)
+        )
+    for finding in findings or []:
+        if isinstance(finding, dict) and "evidence" in finding:
+            reported.extend(extract_numbers_with_precision(finding["evidence"]))
+
+    grounded = 0
+    ungrounded: list[float] = []
+    for val, is_pct, decimals in reported:
+        if is_number_grounded(val, is_pct, tool_nums, decimals=decimals):
+            grounded += 1
+        else:
+            ungrounded.append(val)
+
+    total = len(reported)
+    return {
+        "grounded": grounded,
+        "total": total,
+        "rate": (grounded / total) if total > 0 else None,
+        "ungrounded": ungrounded,
+    }
