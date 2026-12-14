@@ -4,6 +4,7 @@ Diagnostic tools return facts; submit_diagnosis validates and records the final 
 """
 import json
 import re
+import subprocess
 from typing import Any
 
 from tcc import baseline
@@ -26,6 +27,35 @@ from tcc.schema import (
 
 _CLUSTER = {"type": "string", "description": "Cluster id, as returned by list_clusters."}
 _WINDOW = {"type": "integer", "description": "Evaluation window in seconds.", "default": 300}
+K8S_CONTEXT_BY_CLUSTER = {
+    "tcc-a": "kwok-tcc-a",
+    "tcc-b": "kwok-tcc-b",
+}
+SLURM_CONTROLLER_BY_CLUSTER = {
+    "hpc-1": "slurm-controller-1",
+}
+_SLURM_DIAG_STATES = frozenset({
+    "PENDING",
+    "FAILED",
+    "NODE_FAIL",
+    "OUT_OF_MEMORY",
+    "TIMEOUT",
+    "BOOT_FAIL",
+    "DEADLINE",
+    "CANCELLED",
+    "SUSPENDED",
+    "PREEMPTED",
+    "REQUEUED",
+})
+_SLURM_ERROR_STATES = frozenset({
+    "FAILED",
+    "NODE_FAIL",
+    "OUT_OF_MEMORY",
+    "TIMEOUT",
+    "BOOT_FAIL",
+    "DEADLINE",
+})
+_SCONTROL_KV_RE = re.compile(r"(?:^|\s)([A-Z][A-Za-z0-9_/]*)=(.*?)(?=\s+[A-Z][A-Za-z0-9_/]*=|$)")
 RECOMMENDATION_RE = re.compile(
     r"\b(recommend\w*|advise\w*|suggest\w*|should\s+(?:increase|decrease|reduce|scale|add|remove|drain|uncordon|restart|adjust|allocate|consider)|deveria\w*|recomend\w*|sugir\w*)\b",
     re.IGNORECASE,
@@ -129,6 +159,26 @@ TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "get_workload_diagnostics",
+            "description": (
+                "Inspect unstructured workload diagnostics for one cluster. In Kubernetes, returns the latest "
+                "Warning events (namespace, kind, name, reason, message, count). In Slurm, parses recent "
+                "pending or failed jobs from scontrol and includes log_tail (last 1500 chars of stdout/stderr) "
+                "for jobs in error states."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "cluster": _CLUSTER,
+                    "limit": {"type": "integer", "default": 10},
+                },
+                "required": ["cluster"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "run_rule_checks",
             "description": (
                 "Run deterministic threshold checks for every supported classification on one cluster "
@@ -176,6 +226,177 @@ def _get_metric_history(
     node: str | None = None,
 ) -> dict:
     return get_adapter(cluster).get_metric_history(metric=metric, window_s=window_s, node=node)
+
+
+def _parse_k8s_warning_events(raw_json: str, limit: int = 10) -> tuple[list[dict], int]:
+    """Parse kubectl events JSON and return the latest `limit` non-Normal events."""
+    payload = json.loads(raw_json or "{}")
+    items = payload.get("items") or []
+    filtered = [item for item in items if (item.get("type") or "Warning") != "Normal"]
+    filtered.sort(
+        key=lambda item: (
+            item.get("lastTimestamp")
+            or item.get("eventTime")
+            or (item.get("metadata") or {}).get("creationTimestamp")
+            or ""
+        )
+    )
+    recent = list(reversed(filtered[-limit:]))
+    events: list[dict] = []
+    for item in recent:
+        involved = item.get("involvedObject") or {}
+        meta = item.get("metadata") or {}
+        raw_count = item.get("count") or (item.get("series") or {}).get("count") or 1
+        try:
+            count_val = int(raw_count)
+        except (TypeError, ValueError):
+            count_val = 1
+        events.append({
+            "namespace": involved.get("namespace") or meta.get("namespace") or "default",
+            "kind": involved.get("kind"),
+            "name": involved.get("name"),
+            "reason": item.get("reason"),
+            "message": item.get("message"),
+            "count": count_val,
+        })
+    return events, len(filtered)
+
+
+def _parse_scontrol_jobs(raw_text: str, limit: int = 10) -> tuple[list[dict], int]:
+    """Parse `scontrol show job -o` output into diagnostic job records."""
+    parsed_jobs: list[dict] = []
+    for line in (raw_text or "").splitlines():
+        stripped = line.strip()
+        if not stripped or "No jobs in the system" in stripped:
+            continue
+        fields = {m.group(1): m.group(2).strip() for m in _SCONTROL_KV_RE.finditer(stripped)}
+        raw_state = fields.get("JobState")
+        base_state = (raw_state or "").split()[0].rstrip("+")
+        if base_state not in _SLURM_DIAG_STATES:
+            continue
+
+        raw_id = fields.get("JobId")
+        job_id: int | str | None = int(raw_id) if raw_id and raw_id.isdigit() else raw_id
+        raw_cpus = fields.get("NumCPUs")
+        num_cpus = int(raw_cpus) if raw_cpus and raw_cpus.isdigit() else None
+        raw_stdout = (fields.get("StdOut") or "").strip()
+        stdout_path = None if raw_stdout in ("", "(null)") else raw_stdout
+
+        job: dict[str, Any] = {
+            "job_id": job_id,
+            "name": fields.get("JobName"),
+            "state": raw_state,
+            "reason": fields.get("Reason"),
+            "exit_code": fields.get("ExitCode"),
+            "num_cpus": num_cpus,
+            "stdout_path": stdout_path,
+        }
+        batch_host = fields.get("BatchHost")
+        if batch_host and batch_host not in ("", "(null)"):
+            job["_batch_host"] = batch_host
+        parsed_jobs.append(job)
+
+    parsed_jobs.sort(key=lambda j: j["job_id"] if isinstance(j["job_id"], int) else 0, reverse=True)
+    return parsed_jobs[:limit], len(parsed_jobs)
+
+
+def _read_slurm_log_tail(controller: str, stdout_path: str, batch_host: str | None = None) -> str | None:
+    """Read up to the last 1500 chars of a Slurm job output file via docker exec."""
+    containers = [controller]
+    if batch_host in ("compute-1", "compute-2"):
+        containers.append(f"slurm-{batch_host}-1")
+    for container in containers:
+        try:
+            res = subprocess.run(
+                ["docker", "exec", container, "tail", "-c", "1500", stdout_path],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if res.returncode == 0 and res.stdout:
+            return res.stdout
+    return None
+
+
+def get_workload_diagnostics(cluster: str, limit: int = 10) -> dict:
+    """Return unstructured Kubernetes Warning events or Slurm scontrol/log diagnostics."""
+    safe_limit = max(1, min(int(limit), 100))
+
+    if cluster in K8S_CONTEXT_BY_CLUSTER:
+        context = K8S_CONTEXT_BY_CLUSTER[cluster]
+        events: list[dict] = []
+        total = 0
+        error_note: str | None = None
+        try:
+            res = subprocess.run(
+                [
+                    "kubectl",
+                    "--context",
+                    context,
+                    "get",
+                    "events",
+                    "--all-namespaces",
+                    "--field-selector",
+                    "type!=Normal",
+                    "-o",
+                    "json",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if res.returncode == 0:
+                events, total = _parse_k8s_warning_events(res.stdout, limit=safe_limit)
+            else:
+                error_note = res.stderr.strip() or f"kubectl exited with {res.returncode}"
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            error_note = str(exc)
+
+        data: dict[str, Any] = {"orchestrator": "kubernetes", "events": events, "total": total}
+        if error_note:
+            data["note"] = error_note
+        return envelope(cluster, 0, data, [], eval_time=get_eval_time())
+
+    if cluster in SLURM_CONTROLLER_BY_CLUSTER:
+        controller = SLURM_CONTROLLER_BY_CLUSTER[cluster]
+        jobs: list[dict] = []
+        total = 0
+        error_note = None
+        try:
+            res = subprocess.run(
+                ["docker", "exec", controller, "scontrol", "show", "job", "-o"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            combined = f"{res.stdout}\n{res.stderr}"
+            if res.returncode == 0:
+                jobs, total = _parse_scontrol_jobs(res.stdout, limit=safe_limit)
+            elif "No jobs in the system" not in combined:
+                error_note = res.stderr.strip() or f"scontrol exited with {res.returncode}"
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            error_note = str(exc)
+
+        for job in jobs:
+            batch_host = job.pop("_batch_host", None)
+            base_state = (job.get("state") or "").split()[0].rstrip("+")
+            stdout_path = job.get("stdout_path")
+            if base_state in _SLURM_ERROR_STATES and stdout_path and stdout_path != "/dev/null":
+                log_tail = _read_slurm_log_tail(controller, stdout_path, batch_host=batch_host)
+                if log_tail is not None:
+                    job["log_tail"] = log_tail
+
+        data = {"orchestrator": "slurm", "jobs": jobs, "total": total}
+        if error_note:
+            data["note"] = error_note
+        return envelope(cluster, 0, data, [], eval_time=get_eval_time())
+
+    raise ValueError(f"unknown cluster: {cluster}")
 
 
 def _rule_check_values(
@@ -393,13 +614,14 @@ _DISPATCH = {
     "list_nodes": _list_nodes,
     "list_pending_workloads": _list_pending_workloads,
     "get_metric_history": _get_metric_history,
+    "get_workload_diagnostics": get_workload_diagnostics,
     "run_rule_checks": run_rule_checks,
 }
 
 
 TOOLS_NO_INV = [
     t for t in TOOLS
-    if t["function"]["name"] not in {"list_pending_workloads", "get_metric_history"}
+    if t["function"]["name"] not in {"list_pending_workloads", "get_metric_history", "get_workload_diagnostics"}
 ]
 
 

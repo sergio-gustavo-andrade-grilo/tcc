@@ -17,7 +17,7 @@ CLASSIFICATIONS = (
 )
 SCOPES = ("cluster", "node")
 EXTENDED_SCENARIO_IDS = {"k8s_multi_cluster_concurrent"}
-SUBSETS = ("base", "extended", "holdout", "investigation")
+SUBSETS = ("base", "extended", "holdout", "investigation", "textual")
 
 
 def wilson_ci(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
@@ -153,7 +153,9 @@ def breakdown_by_finding_field(
 
 
 def scenario_subset(scenario_id: str) -> str:
-    """Classify a scenario identifier into 'base', 'extended', 'holdout', or 'investigation'."""
+    """Classify a scenario identifier into 'base', 'extended', 'holdout', 'investigation', or 'textual'."""
+    if scenario_id.startswith("txt_"):
+        return "textual"
     if scenario_id.startswith("inv_"):
         return "investigation"
     if scenario_id.startswith("holdout_"):

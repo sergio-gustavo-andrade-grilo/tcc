@@ -1,6 +1,7 @@
 import urllib.request
 """Controlled multi-orchestrator scenario runner and evaluation harness (Slurm + Kubernetes/KWOK)."""
 import argparse
+from datetime import datetime, timezone
 import json
 import random
 import subprocess
@@ -8,7 +9,7 @@ import time
 from collections import Counter
 
 from tcc import prometheus
-from tcc.agent import SYSTEM_PROMPT, run_agent
+from tcc.agent import SYSTEM_PROMPT, build_system_prompt, run_agent
 from tcc.baseline import run_deterministic
 from tcc.llm import LLMClient
 from tcc.runlog import append_record, new_run_id, reproducibility_metadata
@@ -85,6 +86,115 @@ def _setup_k8s_missing_telemetry() -> None:
     )
 
 
+def _setup_txt_k8s_taint_unschedulable() -> None:
+    """Taint all tcc-a nodes with dedicated=gpu:NoSchedule and apply a pod without tolerations."""
+    subprocess.run(
+        ["kubectl", "--context", K8S_CONTEXT, "taint", "nodes", "--all", "dedicated=gpu:NoSchedule", "--overwrite"],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    _kubectl_apply(_k8s_pod("tainted-pending-pod", "4", "8Gi", "1", "1Gi"), context=K8S_CONTEXT)
+
+
+def _teardown_txt_k8s_taint() -> None:
+    subprocess.run(
+        ["kubectl", "--context", K8S_CONTEXT, "taint", "nodes", "--all", "dedicated-"],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def _setup_txt_k8s_image_pull_error() -> None:
+    """Create a Pending/ImagePullBackOff pod on tcc-b and an associated Warning Event."""
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    manifest = "\n---\n".join([
+        _k8s_pod("ml-worker", "4", "8Gi", "1m", "1Mi", node="kwok-node-1"),
+        f"""apiVersion: v1
+kind: Event
+metadata:
+  name: ml-worker-pull-error
+  namespace: default
+involvedObject:
+  apiVersion: v1
+  kind: Pod
+  name: ml-worker
+  namespace: default
+reason: Failed
+message: 'Failed to pull image "registry.local/ml-worker:broken-sha": rpc error: manifest unknown'
+type: Warning
+count: 3
+firstTimestamp: "{now_iso}"
+lastTimestamp: "{now_iso}"
+source:
+  component: kubelet
+""",
+    ])
+    _kubectl_apply(manifest, context=K8S_CONTEXT_B)
+    time.sleep(2)
+    status_patch = json.dumps({
+        "status": {
+            "phase": "Pending",
+            "containerStatuses": [{
+                "name": "app",
+                "ready": False,
+                "restartCount": 0,
+                "image": "registry.local/ml-worker:broken-sha",
+                "imageID": "",
+                "state": {
+                    "waiting": {
+                        "reason": "ImagePullBackOff",
+                        "message": 'Back-off pulling image "registry.local/ml-worker:broken-sha"',
+                    }
+                },
+            }],
+        }
+    })
+    subprocess.run(
+        ["kubectl", "--context", K8S_CONTEXT_B, "patch", "pod", "ml-worker", "--subresource=status", "--type=merge", "-p", status_patch],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def _setup_txt_slurm_oom_stderr() -> None:
+    """Submit failing Slurm jobs writing CUDA OOM stderr into /app before eval_ts."""
+    for idx, delay_s in enumerate((40, 48), start=1):
+        _slurm_exec(
+            f'sbatch -c1 -o /app/slurm-oom-{idx}.out --wrap '
+            f'"echo \'RuntimeError: CUDA out of memory. Tried to allocate 24.00 GiB\' >&2; sleep {delay_s}; exit 1"'
+        )
+
+
+def _pre_arm_txt_slurm_oom_stderr(arm: str) -> None:
+    """Ensure a FAILED job with /app/slurm-oom-*.out exists in scontrol before the agent arm runs."""
+    if arm != "agent":
+        return
+    # Submit an immediate failing job and wait until it enters FAILED state (with log file written),
+    # plus short staggered backups so MinJobAge=10 never expires mid-episode.
+    _slurm_exec(
+        'sbatch -c1 -o /app/slurm-oom-arm-0.out --wrap '
+        '"echo \'RuntimeError: CUDA out of memory. Tried to allocate 24.00 GiB\' >&2; sleep 1; exit 1"'
+    )
+    for idx, delay_s in enumerate((10, 20, 30), start=1):
+        _slurm_exec(
+            f'sbatch -c1 -o /app/slurm-oom-arm-{idx}.out --wrap '
+            f'"echo \'RuntimeError: CUDA out of memory. Tried to allocate 24.00 GiB\' >&2; sleep {delay_s}; exit 1"'
+        )
+    for _ in range(10):
+        res = subprocess.run(
+            [*SLURM_COMPOSE, "bash", "-lc", "scontrol show job -o"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if "JobState=FAILED" in res.stdout and "/app/slurm-oom-arm-0.out" in res.stdout:
+            return
+        time.sleep(1)
+
+
 def reset_slurm() -> None:
     _slurm_exec("squeue -h -o %i | xargs -r scancel >/dev/null 2>&1 || true")
     _slurm_exec(
@@ -133,6 +243,11 @@ def _reset_k8s_context(context: str) -> None:
     )
     subprocess.run(
         ["kubectl", "--context", context, "delete", "pods", "--all", "--force", "--grace-period=0"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    subprocess.run(
+        ["kubectl", "--context", context, "delete", "events", "--all", "--ignore-not-found"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
@@ -813,14 +928,82 @@ SCENARIOS = [
         "expected_facts": ["tcc-a"],
         "expected_observations": [],
     },
+    # ==================== TEXTUAL SUITE (Unstructured K8s Events & Slurm scontrol/logs) ====================
+    {
+        "id": "txt_k8s_taint_unschedulable",
+        "orchestrator": "kubernetes",
+        "cluster": K8S_CLUSTER,
+        "category": "positive",
+        "window_s": 30,
+        "wait_s": 55,
+        "setup": _setup_txt_k8s_taint_unschedulable,
+        "teardown": _teardown_txt_k8s_taint,
+        "expected": [
+            {
+                "cluster": K8S_CLUSTER,
+                "scope": "cluster",
+                "resource": K8S_CLUSTER,
+                "classification": "stranded_capacity",
+            }
+        ],
+        "expected_facts": ["taint", "untolerated"],
+        "expected_observations": [],
+    },
+    {
+        "id": "txt_k8s_image_pull_error",
+        "orchestrator": "kubernetes",
+        "cluster": K8S_CLUSTER_B,
+        "category": "negative",
+        "window_s": 30,
+        "wait_s": 55,
+        "setup": _setup_txt_k8s_image_pull_error,
+        "expected": [],
+        "expected_facts": ["registry.local/ml-worker", "manifest unknown"],
+        "expected_observations": ["manifest unknown"],
+    },
+    {
+        "id": "txt_slurm_oom_stderr",
+        "orchestrator": "slurm",
+        "cluster": SLURM_CLUSTER,
+        "category": "negative",
+        "window_s": 45,
+        "wait_s": 55,
+        "setup": _setup_txt_slurm_oom_stderr,
+        "pre_arm": _pre_arm_txt_slurm_oom_stderr,
+        "teardown": lambda: _slurm_exec("rm -f /app/slurm-oom-*.out"),
+        "expected": [],
+        "expected_facts": ["CUDA out of memory", "24.00"],
+        "expected_observations": ["CUDA out of memory"],
+    },
+    {
+        "id": "txt_slurm_partition_limit",
+        "orchestrator": "slurm",
+        "cluster": SLURM_CLUSTER,
+        "category": "positive",
+        "window_s": 45,
+        "wait_s": 70,
+        "setup": lambda: _slurm_exec('sbatch -n 9 -o /dev/null --wrap "sleep 120"'),
+        "expected": [
+            {
+                "cluster": SLURM_CLUSTER,
+                "scope": "cluster",
+                "resource": SLURM_CLUSTER,
+                "classification": "stranded_capacity",
+            }
+        ],
+        "expected_facts": ["9", "hpc-1"],
+        "expected_observations": [],
+    },
 ]
 
 EXTENDED_SCENARIO_IDS = {"k8s_multi_cluster_concurrent"}
 
 
 def scenario_suite(scenario: dict) -> str:
-    """Return suite bucket ('base', 'extended', 'holdout', or 'investigation') for a scenario."""
+    """Return suite bucket ('base', 'extended', 'holdout', 'investigation', or 'textual') for a scenario."""
     sid = scenario["id"]
+    if sid.startswith("txt_"):
+        return "textual"
     if sid.startswith("inv_"):
         return "investigation"
     if sid.startswith("holdout_"):
@@ -999,9 +1182,9 @@ def main() -> None:
     parser.add_argument("--orchestrator", choices=["all", "slurm", "kubernetes", "multi"], default="all")
     parser.add_argument(
         "--suite",
-        choices=["all", "base", "extended", "holdout", "investigation"],
+        choices=["all", "base", "extended", "holdout", "investigation", "textual"],
         default="all",
-        help="Scenario suite to run: 'base' (original 16), 'extended' (k8s multi-cluster), 'holdout' (out-of-sample), 'investigation' (6 root-cause scenarios), or 'all' (default).",
+        help="Scenario suite to run: 'base', 'extended', 'holdout', 'investigation', 'textual', or 'all' (default).",
     )
     parser.add_argument("--only", nargs="*", help="Optional subset of scenario IDs to run.")
     parser.add_argument("--repeats", type=int, default=1, help="Number of full suite repetitions (default: 1).")
@@ -1204,9 +1387,16 @@ def main() -> None:
                     for agent_arm in ("agent_no_inv", "agent"):
                         if agent_arm not in args.arms or llm is None:
                             continue
+                        if sc.get("pre_arm"):
+                            sc["pre_arm"](agent_arm)
                         arm_tools = TOOLS_NO_INV if agent_arm == "agent_no_inv" else TOOLS
+                        arm_prompt = (
+                            SYSTEM_PROMPT
+                            if agent_arm == "agent"
+                            else build_system_prompt(thresholds, include_workload_diagnostics=False)
+                        )
                         totals[agent_arm]["runs"] += 1
-                        repro = reproducibility_metadata(model=llm.model, prompt=SYSTEM_PROMPT, run_id=run_id)
+                        repro = reproducibility_metadata(model=llm.model, prompt=arm_prompt, run_id=run_id)
                         task = _agent_task(sc)
                         t0 = time.perf_counter()
                         try:

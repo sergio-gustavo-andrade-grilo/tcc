@@ -67,7 +67,7 @@ def test_metrics_from_counts():
 def test_scenarios_structural_invariants():
     ids = [sc["id"] for sc in SCENARIOS]
     assert len(ids) == len(set(ids))
-    assert len(SCENARIOS) == 30
+    assert len(SCENARIOS) == 34
     assert "k8s_boundary_full_no_pending" in ids
     assert "slurm_positive_draining_with_pending" in ids
     assert "k8s_multi_cluster_concurrent" in ids
@@ -87,6 +87,12 @@ def test_scenarios_structural_invariants():
         "inv_k8s_cordoned_node",
         "inv_cross_cluster_k8s_pending_slurm_idle",
     } <= set(ids)
+    assert {
+        "txt_k8s_taint_unschedulable",
+        "txt_k8s_image_pull_error",
+        "txt_slurm_oom_stderr",
+        "txt_slurm_partition_limit",
+    } <= set(ids)
     assert any(sc["orchestrator"] == "multi" for sc in SCENARIOS)
 
     suites = [scenario_suite(sc) for sc in SCENARIOS]
@@ -94,6 +100,7 @@ def test_scenarios_structural_invariants():
     assert suites.count("extended") == 1
     assert suites.count("holdout") == 6
     assert suites.count("investigation") == 7
+    assert suites.count("textual") == 4
 
     for sc in SCENARIOS:
         for exp in sc["expected"]:
@@ -490,6 +497,7 @@ def test_summarize_breakdown_by_subset():
     assert scenario_subset("k8s_multi_cluster_concurrent") == "extended"
     assert scenario_subset("holdout_k8s_over_provisioned") == "holdout"
     assert scenario_subset("inv_k8s_impossible_pod_request") == "investigation"
+    assert scenario_subset("txt_k8s_taint_unschedulable") == "textual"
 
     rows = [
         {"arm": "agent", "scenario": "slurm_healthy_idle", "status": "ok", "tp": 0, "fp": 0, "fn": 0, "expected": [], "latency_s": 1.0},
