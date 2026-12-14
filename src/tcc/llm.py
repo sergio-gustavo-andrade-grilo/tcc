@@ -28,8 +28,9 @@ class LLMClient:
         model: str | None = None,
         temperature: float = 0.0,
         http: httpx.Client | None = None,
-        max_attempts: int = 3,
-        backoff_base_s: float = 1.0,
+        max_attempts: int = 5,
+        backoff_base_s: float = 15.0,
+        min_interval_s: float = 4.0,
     ) -> None:
         self.base_url = (base_url or os.environ.get("LLM_BASE_URL", "https://openrouter.ai/api/v1")).rstrip("/")
         self.api_key = api_key or os.environ.get("LLM_API_KEY")
@@ -43,6 +44,8 @@ class LLMClient:
         self.temperature = temperature
         self.max_attempts = max_attempts
         self.backoff_base_s = backoff_base_s
+        self.min_interval_s = min_interval_s if http is None else 0.0
+        self._last_call_t = 0.0
         self._http = http or httpx.Client(timeout=120)
 
     def chat(self, messages: list[dict], tools: list[dict] | None = None) -> tuple[dict, dict]:
@@ -51,10 +54,17 @@ class LLMClient:
         if tools:
             payload["tools"] = tools
 
-        start = time.perf_counter()
         last_error: str | None = None
+        throttle_s = 0.0
 
         for attempt in range(self.max_attempts):
+            if self.min_interval_s > 0 and self._last_call_t > 0:
+                wait = self.min_interval_s - (time.perf_counter() - self._last_call_t)
+                if wait > 0:
+                    time.sleep(wait)
+                    throttle_s += wait
+            start = time.perf_counter()
+            self._last_call_t = start
             try:
                 response = self._http.post(
                     f"{self.base_url}/chat/completions",
@@ -90,6 +100,7 @@ class LLMClient:
                     "completion_tokens": usage.get("completion_tokens"),
                     "reasoning_tokens": reasoning_tokens,
                     "retries": attempt,
+                    "throttle_s": round(throttle_s, 2),
                 }
                 return message, stats
 

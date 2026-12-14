@@ -16,7 +16,7 @@ def build_system_prompt(thresholds: Thresholds = Thresholds()) -> str:
 
 Workflow & Rules:
 1. Discover & Run Rule Checks: Call `list_clusters` to discover active clusters and their `supported_diagnoses`, then call `run_rule_checks(cluster, window_s)` for each inspected cluster to evaluate deterministic candidate rules for its supported classifications.
-2. Verify, Investigate Root Cause & Override with Telemetry: Inspect raw telemetry using `get_cluster_overview` and `list_nodes` (especially when node-scoped diagnoses are supported or pending workloads exist) to confirm or discard each candidate returned by `run_rule_checks`. Whenever workloads are pending or blocked (`workloads_by_state.pending > 0`, `unschedulable_pods > 0`, or `held > 0`), call `list_pending_workloads` to inspect per-pod resource requests (including impossible requests exceeding node capacity), waiting/unschedulable reasons (`CrashLoopBackOff`, `ImagePullBackOff`, `Unschedulable`), or Slurm queue reasons. Call `get_metric_history` to inspect temporal trends/transience across `window_s` (confirming sustained vs. transient bursts) and to check out-of-taxonomy signals such as `failed_jobs`. You may override `run_rule_checks` (confirming an omitted anomaly or discarding a false positive) whenever the underlying telemetry evidence shows another cause.
+2. Targeted Investigation & Override (Be Concise with Tool Calls): Inspect raw telemetry using `get_cluster_overview` and `list_nodes` to confirm or discard each candidate returned by `run_rule_checks`. Be selective with investigation tools so you finish well within the step budget: call `list_pending_workloads` ONLY when `workloads_by_state.pending > 0`, `unschedulable_pods > 0`, or `held > 0`; call `get_metric_history` ONLY on specific metrics where you need to verify temporal persistence/transience or when `workloads_by_state.failed > 0` (`metric='failed_jobs'`). Never exhaustively poll all metrics on healthy clusters. You may override `run_rule_checks` (confirming an omitted anomaly or discarding a false positive) whenever the underlying telemetry evidence shows another cause.
 3. Out-of-Taxonomy Observations: Record real operational anomalies outside the 5 classification types (`over_provisioned`, `under_provisioned`, `capacity_pressure`, `stranded_capacity`, `capacity_unavailable`) in `observations` (with `cluster`, `text`, and `evidence`), such as failed workload bursts, `CrashLoopBackOff`/`ImagePullBackOff` pods, cordoned/unschedulable nodes, or unexpected missing telemetry. Note that Slurm natively exposes resource allocation rather than effective usage, so never report missing effective-usage series in Slurm as an anomaly or observation.
 4. Grounded Explanations & Cross-Cluster Synthesis:
    - Emit ONLY confirmed anomalies in `findings` (or `findings: []` when no anomaly criteria are met).
@@ -89,7 +89,7 @@ def run_agent(
     llm: LLMClient,
     tools=TOOLS,
     run=run_tool,
-    max_steps: int = 8,
+    max_steps: int = 18,
     thresholds: Thresholds = Thresholds(),
 ) -> dict:
     system_prompt = SYSTEM_PROMPT if thresholds == Thresholds() else build_system_prompt(thresholds)

@@ -67,7 +67,7 @@ def test_metrics_from_counts():
 def test_scenarios_structural_invariants():
     ids = [sc["id"] for sc in SCENARIOS]
     assert len(ids) == len(set(ids))
-    assert len(SCENARIOS) == 29
+    assert len(SCENARIOS) == 30
     assert "k8s_boundary_full_no_pending" in ids
     assert "slurm_positive_draining_with_pending" in ids
     assert "k8s_multi_cluster_concurrent" in ids
@@ -93,7 +93,7 @@ def test_scenarios_structural_invariants():
     assert suites.count("base") == 16
     assert suites.count("extended") == 1
     assert suites.count("holdout") == 6
-    assert suites.count("investigation") == 6
+    assert suites.count("investigation") == 7
 
     for sc in SCENARIOS:
         for exp in sc["expected"]:
@@ -605,7 +605,7 @@ def test_expected_facts_observations_and_override_metrics(monkeypatch, tmp_path)
     monkeypatch.setattr(
         run_eval_mod,
         "run_agent",
-        lambda task, llm, max_steps=8: {
+        lambda task, llm, tools=None, max_steps=8: {
             "diagnosis": {
                 "cross_cluster_summary": "Cluster tcc-a has pending pod unschedulable-huge-pod requesting 1000 CPUs.",
                 "summary": "Cluster tcc-a has pending pod unschedulable-huge-pod requesting 1000 CPUs.",

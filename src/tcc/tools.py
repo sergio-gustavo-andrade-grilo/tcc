@@ -397,6 +397,12 @@ _DISPATCH = {
 }
 
 
+TOOLS_NO_INV = [
+    t for t in TOOLS
+    if t["function"]["name"] not in {"list_pending_workloads", "get_metric_history"}
+]
+
+
 def run_tool(name: str, args: dict) -> str:
     """Runs a read-only tool and always returns a JSON string, errors included."""
     function = _DISPATCH.get(name)

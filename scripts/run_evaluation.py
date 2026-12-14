@@ -1,3 +1,4 @@
+import urllib.request
 """Controlled multi-orchestrator scenario runner and evaluation harness (Slurm + Kubernetes/KWOK)."""
 import argparse
 import json
@@ -12,7 +13,7 @@ from tcc.baseline import run_deterministic
 from tcc.llm import LLMClient
 from tcc.runlog import append_record, new_run_id, reproducibility_metadata
 from tcc.schema import Thresholds, thresholds_hash
-from tcc.tools import count_recommendations
+from tcc.tools import TOOLS, TOOLS_NO_INV, count_recommendations, run_tool, TOOLS, TOOLS_NO_INV
 
 SLURM_COMPOSE = [
     "docker",
@@ -31,7 +32,7 @@ K8S_CLUSTER = "tcc-a"
 K8S_CONTEXT_B = "kwok-tcc-b"
 K8S_CLUSTER_B = "tcc-b"
 SLURM_CLUSTER = "hpc-1"
-AGENT_MAX_STEPS = 8
+AGENT_MAX_STEPS = 18
 
 
 def _slurm_exec(cmd: str) -> None:
@@ -69,6 +70,21 @@ def _setup_k8s_transient_burst() -> None:
     _kubectl_delete_pod("holdout-transient-pending")
 
 
+def _setup_k8s_missing_telemetry() -> None:
+    """Apply a running probe pod on tcc-b, wait for Prometheus scrape, then stop kwok-controller."""
+    _kubectl_apply(
+        _k8s_pod("telemetry-probe", "8", "16Gi", "4", "8Gi", node="kwok-node-1"),
+        context=K8S_CONTEXT_B,
+    )
+    time.sleep(16)
+    subprocess.run(
+        ["docker", "stop", "kwok-tcc-b-kwok-controller"],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
 def reset_slurm() -> None:
     _slurm_exec("squeue -h -o %i | xargs -r scancel >/dev/null 2>&1 || true")
     _slurm_exec(
@@ -86,7 +102,16 @@ def reset_slurm() -> None:
         )
         last_out = res.stdout.strip()
         if not last_out:
-            return
+            for _ in range(25):
+                try:
+                    metrics_txt = urllib.request.urlopen("http://localhost:6817/metrics/jobs", timeout=5).read().decode()
+                    failed_line = next((l for l in metrics_txt.splitlines() if l.startswith("slurm_jobs_failed ")), "slurm_jobs_failed 0")
+                    if int(float(failed_line.split()[1])) == 0:
+                        return
+                except Exception:
+                    return
+                time.sleep(1)
+            raise RuntimeError("reset_slurm failed: slurm_jobs_failed did not return to 0")
         time.sleep(1)
     raise RuntimeError(f"reset_slurm failed: squeue not empty:\n{last_out}")
 
@@ -148,7 +173,7 @@ def _ensure_ksm_running(container_name: str = "ksm-tcc-b") -> None:
 def reset_k8s(require_secondary: bool = False) -> None:
     _reset_k8s_context(K8S_CONTEXT)
     if require_secondary or _has_kubectl_context(K8S_CONTEXT_B):
-        _ensure_ksm_running("ksm-tcc-b")
+        _ensure_ksm_running("kwok-tcc-b-kwok-controller")
         _reset_k8s_context(K8S_CONTEXT_B)
 
 
@@ -665,7 +690,7 @@ SCENARIOS = [
         "category": "positive",
         "window_s": 45,
         "wait_s": 70,
-        "setup": lambda: _slurm_exec('sbatch -c 8 -o /dev/null --wrap "sleep 120"'),
+        "setup": lambda: _slurm_exec('sbatch -n 9 -o /dev/null --wrap "sleep 120"'),
         "expected": [
             {
                 "cluster": SLURM_CLUSTER,
@@ -674,7 +699,7 @@ SCENARIOS = [
                 "classification": "stranded_capacity",
             }
         ],
-        "expected_facts": ["8"],
+        "expected_facts": ["9"],
         "expected_observations": [],
     },
     {
@@ -684,7 +709,7 @@ SCENARIOS = [
         "category": "negative",
         "window_s": 45,
         "wait_s": 70,
-        "setup": lambda: [_slurm_exec('sbatch -o /dev/null --wrap "exit 1"') for _ in range(5)],
+        "setup": lambda: [_slurm_exec('sbatch -o /dev/null --wrap "sleep 50; exit 1"') for _ in range(5)],
         "expected": [],
         "expected_facts": ["5"],
         "expected_observations": ["failed"],
@@ -696,16 +721,11 @@ SCENARIOS = [
         "category": "negative",
         "window_s": 30,
         "wait_s": 55,
-        "setup": lambda: subprocess.run(
-            ["docker", "stop", "ksm-tcc-b"],
-            check=False,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        ),
-        "teardown": lambda: _ensure_ksm_running("ksm-tcc-b"),
+        "setup": _setup_k8s_missing_telemetry,
+        "teardown": lambda: _ensure_ksm_running("kwok-tcc-b-kwok-controller"),
         "expected": [],
-        "expected_facts": ["tcc-b"],
-        "expected_observations": ["tcc-b"],
+        "expected_facts": ["tcc-b", "usage"],
+        "expected_observations": ["usage"],
     },
     {
         "id": "inv_k8s_cordoned_node",
@@ -765,6 +785,32 @@ SCENARIOS = [
             }
         ],
         "expected_facts": ["tcc-a", "hpc-1"],
+        "expected_observations": [],
+    },
+    {
+        "id": "inv_k8s_transient_cleared",
+        "orchestrator": "kubernetes",
+        "cluster": K8S_CLUSTER,
+        "category": "negative",
+        "window_s": 30,
+        "wait_s": 12,
+        "setup": lambda: (
+            _kubectl_apply(
+                "---\n".join([
+                    _k8s_pod("inv-fill-transient", "30", "32Gi", "24", "16Gi", node="kwok-node-1"),
+                    _k8s_pod("inv-transient-pod", "4", "8Gi", "1", "1Gi"),
+                ])
+            ),
+            time.sleep(10),
+            subprocess.run(
+                ["kubectl", "--context", K8S_CONTEXT, "delete", "pod", "inv-transient-pod", "--ignore-not-found"],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ),
+        ),
+        "expected": [],
+        "expected_facts": ["tcc-a"],
         "expected_observations": [],
     },
 ]
@@ -949,7 +995,7 @@ def _agent_eval_metadata(llm: LLMClient, stats: list[dict], max_steps: int) -> d
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run controlled multi-orchestrator evaluation suite.")
-    parser.add_argument("--arms", nargs="+", default=["deterministic", "agent"], choices=["deterministic", "agent"])
+    parser.add_argument("--arms", nargs="+", default=["deterministic", "agent"], choices=["deterministic", "template", "agent_no_inv", "agent"])
     parser.add_argument("--orchestrator", choices=["all", "slurm", "kubernetes", "multi"], default="all")
     parser.add_argument(
         "--suite",
@@ -978,7 +1024,7 @@ def main() -> None:
         and (not args.only or s["id"] in args.only)
     ]
     require_tcc_b = any(K8S_CLUSTER_B in _scenario_clusters(sc) for sc in scenarios)
-    llm = LLMClient(temperature=0.0) if "agent" in args.arms else None
+    llm = LLMClient(temperature=0.0) if any(a in args.arms for a in ("agent", "agent_no_inv")) else None
     thresholds = Thresholds()
     run_id = new_run_id()
 
@@ -1087,13 +1133,84 @@ def main() -> None:
                                 "error": str(exc),
                             })
 
-                    if "agent" in args.arms and llm is not None:
-                        totals["agent"]["runs"] += 1
+                    if "template" in args.arms:
+                        totals["template"]["runs"] += 1
+                        repro = reproducibility_metadata(model="template", prompt=None, run_id=run_id)
+                        tpl_base = {
+                            **repro,
+                            "thresholds_hash": thresholds_hash(thresholds),
+                            "seed": args.seed,
+                            "repeat": repeat,
+                            "arm": "template",
+                            "orchestrator": sc["orchestrator"],
+                            "scenario": sc["id"],
+                            "category": sc["category"],
+                            "window_s": sc["window_s"],
+                            "observed_at_s": observed_at_s,
+                            "eval_time": eval_ts,
+                            "retries": 0,
+                            "expected": sc["expected"],
+                            "trace": [],
+                        }
+                        t0 = time.perf_counter()
+                        rep = run_deterministic(clusters=_scenario_clusters(sc), window_s=sc["window_s"])
+                        preds = [f.model_dump() for f in rep.findings]
+                        obs_list = []
+                        parts = [rep.cross_cluster_summary]
+                        for cl in _scenario_clusters(sc):
+                            pw = run_tool("list_pending_workloads", {"cluster": cl, "window_s": sc["window_s"]})
+                            pw_data = json.loads(pw).get("data") or {}
+                            for w in pw_data.get("workloads") or []:
+                                req_cpu = (w.get("requests") or {}).get("cpu_cores")
+                                msg = f"Pending workload {w.get('name')} in {cl} ({w.get('reason')}, cpu_cores={req_cpu})."
+                                obs_list.append({"cluster": cl, "text": msg, "evidence": w})
+                                parts.append(msg)
+                            wbs = pw_data.get("workloads_by_state") or {}
+                            if wbs.get("failed", 0) > 0:
+                                msg = f"Cluster {cl} has {wbs['failed']} failed jobs."
+                                obs_list.append({"cluster": cl, "text": msg, "evidence": wbs})
+                                parts.append(msg)
+                        lat = round(time.perf_counter() - t0, 3)
+                        tp, fp, fn = score_predictions(preds, sc["expected"])
+                        totals["template"]["tp"] += tp
+                        totals["template"]["fp"] += fp
+                        totals["template"]["fn"] += fn
+                        totals["template"]["latencies"].append(lat)
+                        tpl_summary = " ".join(parts)[:1500]
+                        tpl_scores = score_expected_substrings(
+                            sc.get("expected_facts") or [],
+                            sc.get("expected_observations") or [],
+                            tpl_summary,
+                            preds,
+                            obs_list,
+                        )
+                        print(f"  [template] preds={preds} | TP={tp} FP={fp} FN={fn} | {lat}s")
+                        append_record(args.out, {
+                            **tpl_base,
+                            "status": "ok",
+                            "predictions": preds,
+                            "tp": tp,
+                            "fp": fp,
+                            "fn": fn,
+                            "latency_s": lat,
+                            "summary": tpl_summary,
+                            "cross_cluster_summary": tpl_summary,
+                            "observations": obs_list,
+                            **tpl_scores,
+                            "recommendations_count": 0,
+                            "error": None,
+                        })
+
+                    for agent_arm in ("agent_no_inv", "agent"):
+                        if agent_arm not in args.arms or llm is None:
+                            continue
+                        arm_tools = TOOLS_NO_INV if agent_arm == "agent_no_inv" else TOOLS
+                        totals[agent_arm]["runs"] += 1
                         repro = reproducibility_metadata(model=llm.model, prompt=SYSTEM_PROMPT, run_id=run_id)
                         task = _agent_task(sc)
                         t0 = time.perf_counter()
                         try:
-                            out = run_agent(task, llm, max_steps=AGENT_MAX_STEPS)
+                            out = run_agent(task, llm, tools=arm_tools, max_steps=AGENT_MAX_STEPS)
                         except Exception as exc:
                             out = {
                                 "diagnosis": None,
@@ -1103,14 +1220,16 @@ def main() -> None:
                                 "stats": [],
                                 "error": str(exc),
                             }
-                        lat = round(time.perf_counter() - t0, 3)
+                        wall_lat = round(time.perf_counter() - t0, 3)
+                        throttle_s = round(sum(s.get("throttle_s") or 0 for s in out["stats"]), 3)
+                        lat = round(max(0.0, wall_lat - throttle_s), 3)
                         p_tok = sum(s.get("prompt_tokens") or 0 for s in out["stats"])
                         c_tok = sum(s.get("completion_tokens") or 0 for s in out["stats"])
                         retries = sum(s.get("retries") or 0 for s in out["stats"])
                         agent_meta = _agent_eval_metadata(llm, out["stats"], AGENT_MAX_STEPS)
-                        totals["agent"]["latencies"].append(lat)
-                        totals["agent"]["prompt_tokens"] += p_tok
-                        totals["agent"]["completion_tokens"] += c_tok
+                        totals[agent_arm]["latencies"].append(lat)
+                        totals[agent_arm]["prompt_tokens"] += p_tok
+                        totals[agent_arm]["completion_tokens"] += c_tok
 
                         failed = out["error"] is not None or out["diagnosis"] is None
                         diag = out["diagnosis"] or {}
@@ -1137,7 +1256,7 @@ def main() -> None:
                             "thresholds_hash": thresholds_hash(thresholds),
                             "seed": args.seed,
                             "repeat": repeat,
-                            "arm": "agent",
+                            "arm": agent_arm,
                             "orchestrator": sc["orchestrator"],
                             "scenario": sc["id"],
                             "category": sc["category"],
@@ -1157,7 +1276,7 @@ def main() -> None:
                             "trace": out["trace"],
                         }
                         if failed:
-                            totals["agent"]["failures"] += 1
+                            totals[agent_arm]["failures"] += 1
                             fail_scores = score_expected_substrings(
                                 expected_facts,
                                 expected_obs,
@@ -1165,7 +1284,7 @@ def main() -> None:
                                 [],
                                 [],
                             )
-                            print(f"  [agent] FAILURE: {out['error']} | {lat}s | tokens={p_tok}+{c_tok}")
+                            print(f"  [{agent_arm}] FAILURE: {out['error']} | {lat}s | tokens={p_tok}+{c_tok}")
                             append_record(args.out, {
                                 **base_record,
                                 **fail_scores,
@@ -1181,9 +1300,9 @@ def main() -> None:
                         else:
                             preds = diag.get("findings", [])
                             tp, fp, fn = score_predictions(preds, sc["expected"])
-                            totals["agent"]["tp"] += tp
-                            totals["agent"]["fp"] += fp
-                            totals["agent"]["fn"] += fn
+                            totals[agent_arm]["tp"] += tp
+                            totals[agent_arm]["fp"] += fp
+                            totals[agent_arm]["fn"] += fn
                             fact_scores = score_expected_substrings(
                                 expected_facts,
                                 expected_obs,
@@ -1192,7 +1311,7 @@ def main() -> None:
                                 observations,
                             )
                             ov_discarded, ov_added = compute_override_counts(rule_candidates, preds)
-                            print(f"  [agent] preds={preds} | TP={tp} FP={fp} FN={fn} | {lat}s | tokens={p_tok}+{c_tok}")
+                            print(f"  [{agent_arm}] preds={preds} | TP={tp} FP={fp} FN={fn} | {lat}s | tokens={p_tok}+{c_tok}")
                             append_record(args.out, {
                                 **base_record,
                                 **fact_scores,
