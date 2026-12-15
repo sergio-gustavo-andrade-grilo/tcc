@@ -524,6 +524,13 @@ def _check_no_recommendations(report: DiagnosisReport) -> None:
 
 def _check_text_grounding(report: DiagnosisReport, tool_outputs: list[Any]) -> None:
     issues: list[str] = []
+    ungrounded_ccs = find_ungrounded_numbers(report.cross_cluster_summary, tool_outputs)
+    if ungrounded_ccs:
+        issues.append(f"cross_cluster_summary: {ungrounded_ccs}")
+    if report.summary and report.summary != report.cross_cluster_summary:
+        ungrounded_summary = find_ungrounded_numbers(report.summary, tool_outputs)
+        if ungrounded_summary:
+            issues.append(f"summary: {ungrounded_summary}")
     for idx, finding in enumerate(report.findings):
         ungrounded = find_ungrounded_numbers(finding.explanation, tool_outputs)
         if ungrounded:
@@ -532,6 +539,10 @@ def _check_text_grounding(report: DiagnosisReport, tool_outputs: list[Any]) -> N
         ungrounded = find_ungrounded_numbers(obs.text, tool_outputs)
         if ungrounded:
             issues.append(f"observations[{idx}].text: {ungrounded}")
+        if obs.evidence:
+            ungrounded_ev = find_ungrounded_numbers(obs.evidence, tool_outputs)
+            if ungrounded_ev:
+                issues.append(f"observations[{idx}].evidence: {ungrounded_ev}")
     if issues:
         raise ValueError(
             "ungrounded numbers found that do not appear in any diagnostic tool output ("
@@ -625,8 +636,14 @@ TOOLS_NO_INV = [
 ]
 
 
-def run_tool(name: str, args: dict) -> str:
+def run_tool(
+    name: str,
+    args: dict,
+    allowed_tools: set[str] | frozenset[str] | None = None,
+) -> str:
     """Runs a read-only tool and always returns a JSON string, errors included."""
+    if allowed_tools is not None and name not in allowed_tools:
+        return json.dumps({"error": f"tool '{name}' is not allowed in this configuration"})
     function = _DISPATCH.get(name)
     if function is None:
         return json.dumps({"error": f"unknown tool: {name}"})

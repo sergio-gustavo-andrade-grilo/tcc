@@ -84,3 +84,4 @@ def append_record(path: str | Path, record: dict) -> None:
     record = {"timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"), **record}
     with path.open("a", encoding="utf-8") as file:
         file.write(json.dumps(record, ensure_ascii=False) + "\n")
+        file.flush()

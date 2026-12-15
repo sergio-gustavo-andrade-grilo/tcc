@@ -388,6 +388,55 @@ def test_validate_diagnosis_numeric_grounding_on_explanation_and_observations(mo
     with pytest.raises(ValueError, match="42"):
         validate_diagnosis(bad_obs, supported_by_cluster=supported, tool_outputs=tool_outputs)
 
+    bad_ccs = {
+        **valid,
+        "cross_cluster_summary": "Cluster tcc-a has 88 ungrounded nodes.",
+    }
+    with pytest.raises(ValueError, match=r"cross_cluster_summary.*88"):
+        validate_diagnosis(bad_ccs, supported_by_cluster=supported, tool_outputs=tool_outputs)
+
+    bad_obs_ev = {
+        **valid,
+        "observations": [
+            {
+                "cluster": "tcc-a",
+                "text": "Cluster tcc-a recorded failed workloads.",
+                "evidence": {"failed": 91},
+            }
+        ],
+    }
+    with pytest.raises(ValueError, match=r"observations\[0\]\.evidence.*91"):
+        validate_diagnosis(bad_obs_ev, supported_by_cluster=supported, tool_outputs=tool_outputs)
+
+
+def test_grounding_comma_numbers_and_bytes_to_gib_gb_conversions():
+    from tcc.grounding import check_numeric_grounding
+
+    tool_out = {
+        "cluster": "hpc-1",
+        "data": {
+            "memory": {
+                "capacity_bytes": 274877906944.0,  # 256 GiB / 274.88 GB
+                "max_node_free_mem_bytes": 4294967296.0,  # 4 GiB / 4.29 GB
+            },
+        },
+    }
+    rec = {
+        "cross_cluster_summary": (
+            "Cluster hpc-1 has 4,294,967,296.0 bytes free memory (4.29 GB), "
+            "and 256.0 GiB (274.88 GB) total memory capacity."
+        ),
+        "predictions": [],
+        "observations": [],
+        "trace": [
+            {"tool": "get_cluster_overview", "arguments": {"cluster": "hpc-1"}, "result": json.dumps(tool_out)},
+            {"tool": "submit_diagnosis", "arguments": {}, "result": "accepted"},
+        ],
+    }
+    g = check_numeric_grounding(rec)
+    assert g["ungrounded"] == []
+    assert g["rate"] == 1.0
+
 
 def test_run_rule_checks_registered_and_evaluates_supported_diagnoses(monkeypatch):
     def _sample(labels: dict, value: float = 1.0) -> dict:

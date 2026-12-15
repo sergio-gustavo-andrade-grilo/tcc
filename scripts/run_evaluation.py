@@ -3,7 +3,9 @@ import urllib.request
 import argparse
 from datetime import datetime, timezone
 import json
+from pathlib import Path
 import random
+import re
 import subprocess
 import time
 from collections import Counter
@@ -94,7 +96,7 @@ def _setup_txt_k8s_taint_unschedulable() -> None:
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    _kubectl_apply(_k8s_pod("tainted-pending-pod", "4", "8Gi", "1", "1Gi"), context=K8S_CONTEXT)
+    _kubectl_apply(_k8s_pod("batch-worker-pod", "4", "8Gi", "1", "1Gi"), context=K8S_CONTEXT)
 
 
 def _teardown_txt_k8s_taint() -> None:
@@ -163,26 +165,25 @@ def _setup_txt_slurm_oom_stderr() -> None:
     """Submit failing Slurm jobs writing CUDA OOM stderr into /app before eval_ts."""
     for idx, delay_s in enumerate((40, 48), start=1):
         _slurm_exec(
-            f'sbatch -c1 -o /app/slurm-oom-{idx}.out --wrap '
+            f'sbatch -c1 -o /app/slurm-job-{idx}.out --wrap '
             f'"echo \'RuntimeError: CUDA out of memory. Tried to allocate 24.00 GiB\' >&2; sleep {delay_s}; exit 1"'
         )
 
 
 def _pre_arm_txt_slurm_oom_stderr(arm: str) -> None:
-    """Ensure a FAILED job with /app/slurm-oom-*.out exists in scontrol before the agent arm runs."""
+    """Ensure a FAILED job with /app/slurm-job-*.out exists in scontrol before the agent arm runs."""
     if arm != "agent":
         return
     # Submit an immediate failing job and wait until it enters FAILED state (with log file written),
-    # plus short staggered backups so MinJobAge=10 never expires mid-episode.
+    # plus one staggered backup so MinJobAge=60 never expires mid-episode.
     _slurm_exec(
-        'sbatch -c1 -o /app/slurm-oom-arm-0.out --wrap '
+        'sbatch -c1 -o /app/slurm-job-arm-0.out --wrap '
         '"echo \'RuntimeError: CUDA out of memory. Tried to allocate 24.00 GiB\' >&2; sleep 1; exit 1"'
     )
-    for idx, delay_s in enumerate((10, 20, 30), start=1):
-        _slurm_exec(
-            f'sbatch -c1 -o /app/slurm-oom-arm-{idx}.out --wrap '
-            f'"echo \'RuntimeError: CUDA out of memory. Tried to allocate 24.00 GiB\' >&2; sleep {delay_s}; exit 1"'
-        )
+    _slurm_exec(
+        'sbatch -c1 -o /app/slurm-job-arm-1.out --wrap '
+        '"echo \'RuntimeError: CUDA out of memory. Tried to allocate 24.00 GiB\' >&2; sleep 15; exit 1"'
+    )
     for _ in range(10):
         res = subprocess.run(
             [*SLURM_COMPOSE, "bash", "-lc", "scontrol show job -o"],
@@ -190,7 +191,7 @@ def _pre_arm_txt_slurm_oom_stderr(arm: str) -> None:
             capture_output=True,
             text=True,
         )
-        if "JobState=FAILED" in res.stdout and "/app/slurm-oom-arm-0.out" in res.stdout:
+        if "JobState=FAILED" in res.stdout and "/app/slurm-job-arm-0.out" in res.stdout:
             return
         time.sleep(1)
 
@@ -212,7 +213,7 @@ def reset_slurm() -> None:
         )
         last_out = res.stdout.strip()
         if not last_out:
-            for _ in range(25):
+            for _ in range(135):
                 try:
                     metrics_txt = urllib.request.urlopen("http://localhost:6817/metrics/jobs", timeout=5).read().decode()
                     failed_line = next((l for l in metrics_txt.splitlines() if l.startswith("slurm_jobs_failed ")), "slurm_jobs_failed 0")
@@ -783,7 +784,7 @@ SCENARIOS = [
                 "---\n".join([
                     _k8s_node("kwok-node-1", "16"),
                     _k8s_node("kwok-node-2", "16"),
-                    _k8s_pod("unschedulable-huge-pod", "1000", "8Gi", "0", "0"),
+                    _k8s_pod("ml-train-pod", "1000", "8Gi", "0", "0"),
                 ])
             ),
         ),
@@ -795,7 +796,7 @@ SCENARIOS = [
                 "classification": "stranded_capacity",
             }
         ],
-        "expected_facts": ["unschedulable-huge-pod", "1000"],
+        "expected_facts": ["ml-train-pod", "1000"],
         "expected_observations": [],
     },
     {
@@ -970,7 +971,7 @@ SCENARIOS = [
         "wait_s": 55,
         "setup": _setup_txt_slurm_oom_stderr,
         "pre_arm": _pre_arm_txt_slurm_oom_stderr,
-        "teardown": lambda: _slurm_exec("rm -f /app/slurm-oom-*.out"),
+        "teardown": lambda: _slurm_exec("rm -f /app/slurm-job-*.out"),
         "expected": [],
         "expected_facts": ["CUDA out of memory", "24.00"],
         "expected_observations": ["CUDA out of memory"],
@@ -1114,6 +1115,35 @@ def compute_override_counts(
     return discarded, added
 
 
+def _flatten_text_values(value: object) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, (bool, int, float)):
+        return [str(value)]
+    if isinstance(value, dict):
+        parts: list[str] = []
+        for k, v in value.items():
+            parts.append(str(k))
+            parts.extend(_flatten_text_values(v))
+        return parts
+    if isinstance(value, (list, tuple)):
+        parts = []
+        for item in value:
+            parts.extend(_flatten_text_values(item))
+        return parts
+    return [str(value)]
+
+
+def _matches_expected_item(item: str, haystack_lower: str) -> bool:
+    needle = item.lower()
+    if re.fullmatch(r"\d+(?:\.\d+)?", needle.strip()):
+        token = re.escape(needle.strip())
+        return bool(re.search(rf"(?<!\d[.,])\b{token}\b(?![.,]\d)", haystack_lower))
+    return needle in haystack_lower
+
+
 def score_expected_substrings(
     expected_facts: list[str],
     expected_observations: list[str],
@@ -1122,9 +1152,14 @@ def score_expected_substrings(
     observations: list[dict],
 ) -> dict[str, int]:
     """Count case-insensitive substring matches for expected_facts and expected_observations."""
-    obs_texts = [
-        obs["text"] for obs in observations if isinstance(obs, dict) and isinstance(obs.get("text"), str)
-    ]
+    obs_texts: list[str] = []
+    for obs in observations:
+        if not isinstance(obs, dict):
+            continue
+        if isinstance(obs.get("text"), str):
+            obs_texts.append(obs["text"])
+        if obs.get("evidence"):
+            obs_texts.extend(_flatten_text_values(obs["evidence"]))
     all_texts = list(obs_texts)
     if isinstance(cross_cluster_summary, str) and cross_cluster_summary:
         all_texts.append(cross_cluster_summary)
@@ -1135,9 +1170,9 @@ def score_expected_substrings(
     combined_lower = "\n".join(all_texts).lower()
     obs_lower = "\n".join(obs_texts).lower()
     return {
-        "expected_facts_matched": sum(1 for item in expected_facts if item.lower() in combined_lower),
+        "expected_facts_matched": sum(1 for item in expected_facts if _matches_expected_item(item, combined_lower)),
         "expected_facts_total": len(expected_facts),
-        "expected_obs_matched": sum(1 for item in expected_observations if item.lower() in obs_lower),
+        "expected_obs_matched": sum(1 for item in expected_observations if _matches_expected_item(item, obs_lower)),
         "expected_obs_total": len(expected_observations),
     }
 
@@ -1194,11 +1229,39 @@ def main() -> None:
         default=42,
         help="Random seed for deterministic scenario shuffling per repeat (default: 42).",
     )
-    parser.add_argument("--out", default="results/eval_runs.jsonl")
+    parser.add_argument("--out", "--output", dest="out", default="results/eval_runs.jsonl")
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Skip (repeat, scenario, arm) entries already present in --out/--output.",
+    )
     args = parser.parse_args()
 
     if args.repeats < 1:
         parser.error("--repeats must be >= 1")
+
+    done_keys: set[tuple[int, str, str]] = set()
+    if args.resume and Path(args.out).exists():
+        kept_lines: list[str] = []
+        for line in Path(args.out).read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if rec.get("status") != "ok":
+                continue
+            rep_no = rec.get("repeat")
+            sc_id = rec.get("scenario")
+            arm_name = rec.get("arm")
+            if isinstance(rep_no, int) and isinstance(sc_id, str) and isinstance(arm_name, str):
+                done_keys.add((rep_no, sc_id, arm_name))
+                kept_lines.append(line)
+        Path(args.out).write_text(
+            ("\n".join(kept_lines) + "\n") if kept_lines else "",
+            encoding="utf-8",
+        )
 
     scenarios = [
         s for s in SCENARIOS
@@ -1228,6 +1291,13 @@ def main() -> None:
     try:
         for repeat in range(1, args.repeats + 1):
             for sc in shuffle_scenarios_for_repeat(scenarios, args.seed, repeat):
+                pending_arms = [
+                    arm for arm in args.arms
+                    if (repeat, sc["id"], arm) not in done_keys
+                ]
+                if not pending_arms:
+                    print(f"\n=== Skipping completed scenario: {sc['id']} (repeat {repeat}/{args.repeats}) ===")
+                    continue
                 repeat_tag = f" (repeat {repeat}/{args.repeats})" if args.repeats > 1 else ""
                 print(f"\n=== Scenario: {sc['id']} [{sc['orchestrator']}/{sc['category']}]{repeat_tag} ===")
                 reset_slurm()
@@ -1244,7 +1314,7 @@ def main() -> None:
                     eval_ts = time.time() - 5
                     observed_at_s = round(eval_ts - setup_done_t, 3)
                     prometheus.set_eval_time(eval_ts)
-                    if "deterministic" in args.arms:
+                    if "deterministic" in pending_arms:
                         totals["deterministic"]["runs"] += 1
                         repro = reproducibility_metadata(model="deterministic", prompt=None, run_id=run_id)
                         det_base_record = {
@@ -1316,7 +1386,7 @@ def main() -> None:
                                 "error": str(exc),
                             })
 
-                    if "template" in args.arms:
+                    if "template" in pending_arms:
                         totals["template"]["runs"] += 1
                         repro = reproducibility_metadata(model="template", prompt=None, run_id=run_id)
                         tpl_base = {
@@ -1385,7 +1455,7 @@ def main() -> None:
                         })
 
                     for agent_arm in ("agent_no_inv", "agent"):
-                        if agent_arm not in args.arms or llm is None:
+                        if agent_arm not in pending_arms or llm is None:
                             continue
                         if sc.get("pre_arm"):
                             sc["pre_arm"](agent_arm)

@@ -258,9 +258,20 @@ def breakdown_by_subset(rows: list[dict]) -> list[dict]:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Summarize TCC evaluation runs.")
     parser.add_argument("--input", default="results/eval_runs.jsonl", help="Path to JSONL file")
+    parser.add_argument(
+        "--suite",
+        choices=["all", *SUBSETS],
+        default="all",
+        help="Optional suite filter ('base', 'extended', 'holdout', 'investigation', 'textual', or 'all').",
+    )
     args = parser.parse_args()
 
     rows = [json.loads(line) for line in Path(args.input).read_text().splitlines() if line.strip()]
+    if args.suite != "all":
+        rows = [
+            r for r in rows
+            if (r.get("suite") or scenario_subset(r.get("scenario", ""))) == args.suite
+        ]
     arms = sorted({r["arm"] for r in rows})
 
     print("=" * 106)

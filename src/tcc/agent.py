@@ -1,5 +1,6 @@
 """The agent loop: LLM -> tool calls -> results -> ... -> submit_diagnosis."""
 import argparse
+import inspect
 import json
 
 from pydantic import ValidationError
@@ -15,26 +16,50 @@ def build_system_prompt(
     include_workload_diagnostics: bool = True,
 ) -> str:
     del thresholds  # Thresholds are evaluated inside run_rule_checks, not hardcoded in the prompt.
-    wdiag_step = (
-        " Always call `get_workload_diagnostics(cluster)` on every inspected cluster "
-        "(in addition to checking pending/failed workloads) so recent Warning events or "
-        "silent workload/job failures and error logs are not missed."
-        if include_workload_diagnostics
-        else ""
-    )
-    wdiag_cite = ", `get_workload_diagnostics`" if include_workload_diagnostics else ""
+    if include_workload_diagnostics:
+        step2_investigation = (
+            " Be selective with investigation tools so you finish well within the step budget: "
+            "call `list_pending_workloads` ONLY when `workloads_by_state.pending > 0`, "
+            "`unschedulable_pods > 0`, or `held > 0`; call `get_metric_history` ONLY when needed "
+            "to verify temporal persistence/transience across `window_s` or when "
+            "`workloads_by_state.failed > 0` (`metric='failed_jobs'`). Never exhaustively poll all "
+            "metrics on healthy clusters. Always call `get_workload_diagnostics(cluster)` on every "
+            "inspected cluster so recent Warning events or silent workload/job failures are not missed."
+        )
+        override_principles = (
+            "\n  - Temporal Persistence: Every capacity classification in `findings` requires sustained "
+            "conditions across the full `window_s` passed to `run_rule_checks`. Never confirm or add a "
+            "classification based on a momentary spike if `get_metric_history` shows the condition started "
+            "more recently than `window_s`."
+            "\n  - Capacity & Scheduling Scope vs. Workload Execution Errors: `findings` covers only resource "
+            "availability, allocation limits, and placement constraints (including taints, selectors, or "
+            "partition limits). If `run_rule_checks` flags a symptom such as `stranded_capacity`, and "
+            "`get_workload_diagnostics` proves the pending workloads are blocked solely by workload-level "
+            "artifact or runtime errors unrelated to resource placement (e.g., `ImagePullBackOff`, `ErrImagePull`, "
+            "`CrashLoopBackOff`, or invalid container image/config), discard that finding and report the "
+            "operational error in `observations` instead."
+        )
+        cite_tools = (
+            "`run_rule_checks`, `get_cluster_overview`, `list_nodes`, "
+            "`list_pending_workloads`, `get_metric_history`, `get_workload_diagnostics`, `list_clusters`"
+        )
+    else:
+        step2_investigation = " Be concise with tool calls so you finish well within the step budget."
+        override_principles = ""
+        cite_tools = "`run_rule_checks`, `get_cluster_overview`, `list_nodes`, `list_clusters`"
+
     return f"""You are a multi-cluster infrastructure diagnostic agent. If the task specifies particular cluster(s), inspect ONLY those clusters; otherwise, inspect all active clusters returned by `list_clusters`. Submit your final structured diagnosis via `submit_diagnosis`.
 
 Workflow & Rules:
 1. Discover & Run Rule Checks: Call `list_clusters` to discover active clusters and their `supported_diagnoses`, then call `run_rule_checks(cluster, window_s)` for each inspected cluster to evaluate deterministic candidate rules for its supported classifications.
-2. Targeted Investigation & Override (Be Concise with Tool Calls): Inspect raw telemetry using `get_cluster_overview` and `list_nodes` to confirm or discard each candidate returned by `run_rule_checks`. Be selective with investigation tools so you finish well within the step budget: call `list_pending_workloads` ONLY when `workloads_by_state.pending > 0`, `unschedulable_pods > 0`, or `held > 0`; call `get_metric_history` ONLY on specific metrics where you need to verify temporal persistence/transience or when `workloads_by_state.failed > 0` (`metric='failed_jobs'`). Never exhaustively poll all metrics on healthy clusters.{wdiag_step} You may override `run_rule_checks` (confirming an omitted anomaly or discarding a false positive) whenever the underlying telemetry evidence shows another cause.
-3. Out-of-Taxonomy Observations: Record real operational anomalies outside the 5 classification types (`over_provisioned`, `under_provisioned`, `capacity_pressure`, `stranded_capacity`, `capacity_unavailable`) in `observations` (with `cluster`, `text`, and `evidence`), such as failed workload bursts, `CrashLoopBackOff`/`ImagePullBackOff` pods, cordoned/unschedulable nodes, or unexpected missing telemetry. Note that Slurm natively exposes resource allocation rather than effective usage, so never report missing effective-usage series in Slurm as an anomaly or observation.
+2. Targeted Investigation & Override: Inspect raw telemetry using `get_cluster_overview` and `list_nodes` to confirm or discard each candidate returned by `run_rule_checks`.{step2_investigation} You may override `run_rule_checks` (confirming an omitted capacity anomaly or discarding a false positive) whenever the underlying telemetry evidence shows another cause.{override_principles}
+3. Out-of-Taxonomy Observations: Record genuine operational anomalies outside the 5 capacity classifications (`over_provisioned`, `under_provisioned`, `capacity_pressure`, `stranded_capacity`, `capacity_unavailable`) in `observations` (with `cluster`, `text`, and `evidence`), such as failed workload bursts, container/artifact errors (`ImagePullBackOff`, `CrashLoopBackOff`), cordoned/unschedulable nodes, or unexpected missing telemetry. Leave `observations: []` when no operational anomaly exists. Never report missing effective-usage series in Slurm as an anomaly or observation.
 4. Grounded Explanations & Cross-Cluster Synthesis:
-   - Emit ONLY confirmed anomalies in `findings` (or `findings: []` when no anomaly criteria are met).
-   - For each finding, write a concise `explanation` (1 to 3 factual sentences) explaining the observed cause grounded in `evidence`.
-   - Write `cross_cluster_summary` (up to 1500 characters) synthesizing the comparative state across all inspected clusters, detected anomalies, affected resources, observations, and evidence-based causes. When a cluster is healthy, describe its state plainly without listing internal classification names.
-   - Cite ONLY numbers explicitly returned by the diagnostic tools (`run_rule_checks`, `get_cluster_overview`, `list_nodes`, `list_pending_workloads`, `get_metric_history`{wdiag_cite}, `list_clusters`). Never invent or extrapolate numbers.
-   - Never emit remediation recommendations or prescriptive advice (no "recommend", "suggest", "advise", "should increase/scale/drain/...", etc.). Report only observed facts and causes, and finish by calling `submit_diagnosis`."""
+  - Emit ONLY confirmed capacity anomalies in `findings` (or `findings: []` when no anomaly criteria are met).
+  - For each finding, write a concise `explanation` (1 to 3 factual sentences) explaining the observed cause grounded in `evidence`.
+  - Write `cross_cluster_summary` (up to 1500 characters) synthesizing the comparative state across all inspected clusters, detected anomalies, affected resources, observations, and evidence-based causes. When a cluster is healthy, describe its state plainly without listing internal classification names.
+  - Cite ONLY numbers explicitly returned by the diagnostic tools ({cite_tools}). Never invent or extrapolate numbers.
+  - Never emit remediation recommendations or prescriptive advice (no "recommend", "suggest", "advise", "should increase/scale/drain/...", etc.). Report only observed facts and causes, and finish by calling `submit_diagnosis`."""
 
 
 SYSTEM_PROMPT = build_system_prompt(Thresholds())
@@ -95,6 +120,16 @@ def _record_observed_diagnoses(observed: dict[str, list[str]], tool_name: str, r
             observed[cid] = ORCHESTRATOR_DIAGNOSES[orch]
 
 
+def _accepts_allowed_tools(run) -> bool:
+    try:
+        params = inspect.signature(run).parameters
+    except (TypeError, ValueError):
+        return False
+    return "allowed_tools" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
 def run_agent(
     task: str,
     llm: LLMClient,
@@ -103,10 +138,19 @@ def run_agent(
     max_steps: int = 18,
     thresholds: Thresholds = Thresholds(),
 ) -> dict:
-    has_wdiag = any(
-        isinstance(t, dict) and (t.get("function") or {}).get("name") == "get_workload_diagnostics"
-        for t in (tools or [])
+    allowed_tools = (
+        frozenset(
+            t_name
+            for t in tools
+            if isinstance(t, dict)
+            for t_name in [(t.get("function") or {}).get("name")]
+            if isinstance(t_name, str) and t_name
+        )
+        if tools is not None
+        else None
     )
+    has_wdiag = allowed_tools is None or "get_workload_diagnostics" in allowed_tools
+    pass_allowed = _accepts_allowed_tools(run)
     system_prompt = (
         SYSTEM_PROMPT
         if thresholds == Thresholds() and has_wdiag
@@ -189,7 +233,12 @@ def run_agent(
 
             try:
                 args = json.loads(raw_args)
-                result = run(name, args)
+                if pass_allowed:
+                    result = run(name, args, allowed_tools=allowed_tools)
+                elif allowed_tools is not None and name not in allowed_tools:
+                    result = json.dumps({"error": f"tool '{name}' is not allowed in this configuration"})
+                else:
+                    result = run(name, args)
             except ValueError:
                 args = None
                 result = json.dumps({"error": "arguments are not valid JSON"})

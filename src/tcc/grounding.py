@@ -4,7 +4,8 @@ import math
 import re
 from typing import Any
 
-_NUMBER_RE = re.compile(r"(?<![A-Za-z0-9_.-])(-?\d+(?:\.\d+)?)(?![A-Za-z0-9_-]|\.\d)(%?)")
+_NUMBER_RE = re.compile(r"(?<![A-Za-z0-9_.-])(-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?![A-Za-z0-9_-]|\.\d)(%?)")
+_BYTES_DIVISORS = (float(1024**3), float(10**9))
 
 
 def extract_numbers_with_precision(value: Any) -> list[tuple[float, bool, int | None]]:
@@ -19,9 +20,9 @@ def extract_numbers_with_precision(value: Any) -> list[tuple[float, bool, int | 
         return found
     if isinstance(value, str):
         for match in _NUMBER_RE.finditer(value):
-            raw_num = match.group(1)
-            decimals = len(raw_num.split(".", 1)[1]) if "." in raw_num else 0
-            found.append((float(raw_num), bool(match.group(2)), decimals))
+            clean_num = match.group(1).replace(",", "")
+            decimals = len(clean_num.split(".", 1)[1]) if "." in clean_num else 0
+            found.append((float(clean_num), bool(match.group(2)), decimals))
         return found
     if isinstance(value, dict):
         for item in value.values():
@@ -43,9 +44,10 @@ def _extract_raw_numbers_from_text(text: str) -> list[tuple[str, float, bool, in
     found: list[tuple[str, float, bool, int]] = []
     for match in _NUMBER_RE.finditer(text):
         raw_num = match.group(1)
+        clean_num = raw_num.replace(",", "")
         pct = match.group(2)
-        decimals = len(raw_num.split(".", 1)[1]) if "." in raw_num else 0
-        found.append((f"{raw_num}{pct}", float(raw_num), bool(pct), decimals))
+        decimals = len(clean_num.split(".", 1)[1]) if "." in clean_num else 0
+        found.append((f"{raw_num}{pct}", float(clean_num), bool(pct), decimals))
     return found
 
 
@@ -100,22 +102,55 @@ def is_number_grounded(
             or math.isclose(val / 100.0, ref, rel_tol=1e-2, abs_tol=pct_abs_tol)
         ):
             return True
+        if not is_percent and abs(ref) >= 1024**2:
+            for divisor in _BYTES_DIVISORS:
+                if math.isclose(val, ref / divisor, rel_tol=1e-2, abs_tol=abs_tol):
+                    return True
     return False
 
 
+def _collect_ungrounded_tokens(
+    value: Any,
+    tool_nums: list[float],
+    trivial_ints: frozenset[int],
+    ungrounded: list[str],
+) -> None:
+    if isinstance(value, bool) or value is None:
+        return
+    if isinstance(value, (int, float)):
+        num = float(value)
+        if not math.isfinite(num):
+            return
+        if num.is_integer() and int(num) in trivial_ints:
+            return
+        if not is_number_grounded(num, False, tool_nums, decimals=None):
+            ungrounded.append(str(value))
+        return
+    if isinstance(value, str):
+        for raw_token, val, is_pct, decimals in _extract_raw_numbers_from_text(value):
+            if not is_pct and val.is_integer() and int(val) in trivial_ints:
+                continue
+            if not is_number_grounded(val, is_pct, tool_nums, decimals=decimals):
+                ungrounded.append(raw_token)
+        return
+    if isinstance(value, dict):
+        for item in value.values():
+            _collect_ungrounded_tokens(item, tool_nums, trivial_ints, ungrounded)
+        return
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            _collect_ungrounded_tokens(item, tool_nums, trivial_ints, ungrounded)
+
+
 def find_ungrounded_numbers(
-    text: str,
+    text: Any,
     tool_outputs: list[Any] | Any,
     trivial_ints: frozenset[int] = frozenset({0, 1, 2, 3}),
 ) -> list[str]:
-    """Return raw numeric tokens in text not supported by tool_outputs."""
+    """Return raw numeric tokens in text or nested evidence values not supported by tool_outputs."""
     tool_nums = extract_tool_numbers_from_outputs(tool_outputs)
     ungrounded: list[str] = []
-    for raw_token, val, is_pct, decimals in _extract_raw_numbers_from_text(text):
-        if not is_pct and val.is_integer() and int(val) in trivial_ints:
-            continue
-        if not is_number_grounded(val, is_pct, tool_nums, decimals=decimals):
-            ungrounded.append(raw_token)
+    _collect_ungrounded_tokens(text, tool_nums, trivial_ints, ungrounded)
     return ungrounded
 
 

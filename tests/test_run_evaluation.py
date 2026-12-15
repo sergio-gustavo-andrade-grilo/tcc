@@ -520,16 +520,52 @@ def test_summarize_breakdown_by_subset():
 
 def test_expected_facts_observations_and_override_metrics(monkeypatch, tmp_path):
     facts = score_expected_substrings(
-        expected_facts=["unschedulable-huge-pod", "1000", "missing-fact"],
-        expected_observations=["failed", "tcc-b"],
-        cross_cluster_summary="Pod UNSCHEDULABLE-HUGE-POD requested 1000 CPUs.",
+        expected_facts=["ml-train-pod", "1000", "9", "missing-fact"],
+        expected_observations=["failed", "5", "tcc-b"],
+        cross_cluster_summary="Pod ML-TRAIN-POD requested 1000 CPUs with 4,294,967,296.0 bytes memory.",
         findings=[{"explanation": "Insufficient node CPU."}],
-        observations=[{"cluster": "hpc-1", "text": "Observed 5 FAILED jobs."}],
+        observations=[{"cluster": "hpc-1", "text": "Observed 15 FAILED jobs and 5 pending."}],
     )
     assert facts == {
         "expected_facts_matched": 2,
-        "expected_facts_total": 3,
-        "expected_obs_matched": 1,
+        "expected_facts_total": 4,
+        "expected_obs_matched": 2,
+        "expected_obs_total": 3,
+    }
+    # Ensure "9" does not match inside "4,294,967,296.0" and "5" does not match inside "15"
+    no_digit_leak = score_expected_substrings(
+        expected_facts=["9", "4", "0"],
+        expected_observations=["5"],
+        cross_cluster_summary="Memory capacity is 4,294,967,296.0 bytes.",
+        findings=[],
+        observations=[{"cluster": "hpc-1", "text": "Observed 15 jobs."}],
+    )
+    assert no_digit_leak["expected_facts_matched"] == 0
+    assert no_digit_leak["expected_obs_matched"] == 0
+
+    # Paraphrased observation text with literal evidence in observations[].evidence
+    ev_match = score_expected_substrings(
+        expected_facts=["manifest unknown", "24.00"],
+        expected_observations=["manifest unknown", "cuda out of memory"],
+        cross_cluster_summary="Image pull failure and OOM job detected.",
+        findings=[],
+        observations=[
+            {
+                "cluster": "tcc-b",
+                "text": "Pod image could not be fetched from registry.",
+                "evidence": {"reason": "Failed", "message": "rpc error: manifest unknown"},
+            },
+            {
+                "cluster": "hpc-1",
+                "text": "Slurm job exited due to GPU memory exhaustion.",
+                "evidence": {"log_tail": "RuntimeError: CUDA out of memory. Tried to allocate 24.00 GiB"},
+            },
+        ],
+    )
+    assert ev_match == {
+        "expected_facts_matched": 2,
+        "expected_facts_total": 2,
+        "expected_obs_matched": 2,
         "expected_obs_total": 2,
     }
 
@@ -615,8 +651,8 @@ def test_expected_facts_observations_and_override_metrics(monkeypatch, tmp_path)
         "run_agent",
         lambda task, llm, tools=None, max_steps=8: {
             "diagnosis": {
-                "cross_cluster_summary": "Cluster tcc-a has pending pod unschedulable-huge-pod requesting 1000 CPUs.",
-                "summary": "Cluster tcc-a has pending pod unschedulable-huge-pod requesting 1000 CPUs.",
+                "cross_cluster_summary": "Cluster tcc-a has pending pod ml-train-pod requesting 1000 CPUs.",
+                "summary": "Cluster tcc-a has pending pod ml-train-pod requesting 1000 CPUs.",
                 "findings": [
                     {
                         "cluster": "tcc-a",
@@ -624,12 +660,12 @@ def test_expected_facts_observations_and_override_metrics(monkeypatch, tmp_path)
                         "resource": "tcc-a",
                         "classification": "stranded_capacity",
                         "evidence": {"pending_min": 1, "cpu_idle": 32.0},
-                        "explanation": "Pod unschedulable-huge-pod requests 1000 CPUs while total idle CPU is 32.0.",
+                        "explanation": "Pod ml-train-pod requests 1000 CPUs while total idle CPU is 32.0.",
                     }
                 ],
                 "observations": [],
             },
-            "report": "Cluster tcc-a has pending pod unschedulable-huge-pod requesting 1000 CPUs.",
+            "report": "Cluster tcc-a has pending pod ml-train-pod requesting 1000 CPUs.",
             "steps": 3,
             "trace": [
                 {
@@ -657,7 +693,7 @@ def test_expected_facts_observations_and_override_metrics(monkeypatch, tmp_path)
                     "result": json.dumps({
                         "cluster": "tcc-a",
                         "data": {
-                            "workloads": [{"name": "unschedulable-huge-pod", "requests": {"cpu_cores": 1000.0}}],
+                            "workloads": [{"name": "ml-train-pod", "requests": {"cpu_cores": 1000.0}}],
                             "total_pending": 1,
                         },
                     }),
@@ -686,7 +722,7 @@ def test_expected_facts_observations_and_override_metrics(monkeypatch, tmp_path)
 
     rec = json.loads(out_path.read_text(encoding="utf-8").strip())
     assert rec["observations"] == []
-    assert "unschedulable-huge-pod" in rec["cross_cluster_summary"]
+    assert "ml-train-pod" in rec["cross_cluster_summary"]
     assert rec["expected_facts_matched"] == 2
     assert rec["expected_facts_total"] == 2
     assert rec["expected_obs_matched"] == 0
@@ -786,3 +822,51 @@ def test_summarize_supports_v5_and_v6_investigation_metrics(tmp_path, monkeypatc
     v6_out = capsys.readouterr().out
     assert "1/1 (100.0%)" in v6_out
     assert "disc=1/1 (100.0%), add=0/1 (0.0%)" in v6_out
+
+
+def test_textual_expectations_summarize_suite_filter_and_resume(tmp_path, monkeypatch, capsys):
+    by_id = {sc["id"]: sc for sc in SCENARIOS}
+    assert by_id["txt_k8s_image_pull_error"]["expected"] == []
+    assert by_id["txt_slurm_oom_stderr"]["expected"] == []
+    assert [e["classification"] for e in by_id["txt_k8s_taint_unschedulable"]["expected"]] == ["stranded_capacity"]
+    assert [e["classification"] for e in by_id["txt_slurm_partition_limit"]["expected"]] == ["stranded_capacity"]
+
+    # summarize --suite filter
+    mixed_path = tmp_path / "mixed.jsonl"
+    mixed_rows = [
+        {"arm": "agent", "scenario": "slurm_healthy_idle", "category": "negative", "status": "ok", "tp": 0, "fp": 0, "fn": 0, "expected": [], "predictions": [], "latency_s": 1.0, "trace": []},
+        {"arm": "agent", "scenario": "txt_slurm_oom_stderr", "category": "negative", "status": "ok", "tp": 0, "fp": 0, "fn": 0, "expected": [], "predictions": [], "latency_s": 1.5, "trace": []},
+    ]
+    mixed_path.write_text("\n".join(json.dumps(r) for r in mixed_rows) + "\n", encoding="utf-8")
+
+    monkeypatch.setattr("sys.argv", ["summarize", "--input", str(mixed_path), "--suite", "textual"])
+    summarize_mod.main()
+    txt_out = capsys.readouterr().out
+    assert "txt_slurm_oom_stderr" in txt_out
+    assert "slurm_healthy_idle" not in txt_out
+
+    # run_evaluation --resume skips already recorded status=='ok' (repeat, scenario, arm) and retries errors
+    out_path = tmp_path / "resume.jsonl"
+    out_path.write_text(
+        "\n".join([
+            json.dumps({"repeat": 1, "scenario": "slurm_healthy_idle", "arm": "deterministic", "status": "ok"}),
+            json.dumps({"repeat": 1, "scenario": "slurm_healthy_idle", "arm": "template", "status": "error"}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    sc = by_id["slurm_healthy_idle"]
+    monkeypatch.setitem(sc, "setup", lambda: None)
+    monkeypatch.setitem(sc, "wait_s", 0)
+    monkeypatch.setattr(run_eval_mod, "reset_slurm", lambda: None)
+    monkeypatch.setattr(run_eval_mod, "reset_k8s", lambda require_secondary=False: None)
+    monkeypatch.setattr(run_eval_mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        run_eval_mod.subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(a[0] if a else [], 0, stdout="", stderr=""),
+    )
+    monkeypatch.setattr("sys.argv", ["run_evaluation", "--arms", "deterministic", "--only", "slurm_healthy_idle", "--repeats", "1", "--output", str(out_path), "--resume"])
+    run_eval_mod.main()
+    resumed_rows = [json.loads(l) for l in out_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert len(resumed_rows) == 1
+    assert resumed_rows[0]["arm"] == "deterministic"

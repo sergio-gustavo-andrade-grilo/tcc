@@ -156,8 +156,18 @@ def test_workload_diagnostics_arm_exposure_and_grounding():
     assert "get_workload_diagnostics" in full_names
     assert "get_workload_diagnostics" not in no_inv_names
 
+    no_inv_prompt = build_system_prompt(include_workload_diagnostics=False)
     assert "get_workload_diagnostics" in build_system_prompt(include_workload_diagnostics=True)
-    assert "get_workload_diagnostics" not in build_system_prompt(include_workload_diagnostics=False)
+    assert "get_workload_diagnostics" not in no_inv_prompt
+    assert "list_pending_workloads" not in no_inv_prompt
+    assert "get_metric_history" not in no_inv_prompt
+    for allowed_name in ("list_clusters", "get_cluster_overview", "list_nodes", "run_rule_checks", "submit_diagnosis"):
+        assert allowed_name in no_inv_prompt
+
+    disallowed = json.loads(
+        run_tool("get_metric_history", {"cluster": "tcc-a", "metric": "cpu_idle"}, allowed_tools=no_inv_names)
+    )
+    assert "error" in disallowed and "not allowed" in disallowed["error"]
 
     unknown = json.loads(run_tool("get_workload_diagnostics", {"cluster": "unknown-cluster"}))
     assert "error" in unknown
@@ -231,4 +241,51 @@ def test_run_agent_uses_prompt_matching_tools_exposure():
     run_agent("Inspect tcc-a", CaptureLLM(), tools=TOOLS_NO_INV)
     run_agent("Inspect tcc-a", CaptureLLM(), tools=TOOLS)
     assert "get_workload_diagnostics" not in seen_prompts[0]
+    assert "list_pending_workloads" not in seen_prompts[0]
+    assert "get_metric_history" not in seen_prompts[0]
     assert "get_workload_diagnostics" in seen_prompts[1]
+
+
+def test_run_agent_enforces_strict_allowed_tools_isolation():
+    class RogueToolLLM:
+        def __init__(self):
+            self.step = 0
+
+        def chat(self, messages, tools=None):
+            self.step += 1
+            if self.step == 1:
+                return {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{
+                        "id": "call-1",
+                        "type": "function",
+                        "function": {
+                            "name": "get_metric_history",
+                            "arguments": json.dumps({"cluster": "tcc-a", "metric": "cpu_idle"}),
+                        },
+                    }],
+                }, {"model": "fake", "prompt_tokens": 1, "completion_tokens": 1, "retries": 0}
+            return {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{
+                    "id": "call-2",
+                    "type": "function",
+                    "function": {
+                        "name": "submit_diagnosis",
+                        "arguments": json.dumps({
+                            "summary": "All clusters healthy.",
+                            "cross_cluster_summary": "All clusters healthy.",
+                            "findings": [],
+                            "observations": [],
+                        }),
+                    },
+                }],
+            }, {"model": "fake", "prompt_tokens": 1, "completion_tokens": 1, "retries": 0}
+
+    outcome = run_agent("Inspect tcc-a", RogueToolLLM(), tools=TOOLS_NO_INV)
+    assert outcome["error"] is None
+    assert outcome["trace"][0]["tool"] == "get_metric_history"
+    err_payload = json.loads(outcome["trace"][0]["result"])
+    assert "not allowed" in err_payload["error"]
