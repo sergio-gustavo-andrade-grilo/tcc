@@ -1,0 +1,111 @@
+==========================================================================================================
+1. SUMMARY BY ARM (MICRO-AVERAGED)
+==========================================================================================================
+Arm            Valid    1stTry   Exact      Wilson95          TP/FP/FN    P      R      F1     Ground   Lat(s)         Tokens
+----------------------------------------------------------------------------------------------------------
+agent          90/115   89/90    80/90      [80.7%, 93.9%]    59/1/9       0.983  0.868  0.922  87.2%    5.25 ± 3.12    9952.28 ± 870.68
+deterministic  115/115   115/115   115/115     [96.8%, 100.0%]   85/0/0       1.000  1.000  1.000  N/A      0.43 ± 0.34    0
+
+================================================================================================
+2. SUMMARY BY ARM AND CATEGORY (FP COUNT ON NEGATIVE/BOUNDARY/TRANSIENT)
+================================================================================================
+Arm            Category     Exact      TP/FP/FN    P      R      F1     Lat(s)
+------------------------------------------------------------------------------------------------
+agent          boundary     7/7       0/0/0       N/A    N/A    N/A    4.31 ± 0.36
+agent          negative     15/15      0/0/0       N/A    N/A    N/A    4.69 ± 1.04
+agent          positive     50/60      59/1/9       0.983  0.868  0.922  5.53 ± 3.71
+agent          transient    8/8       0/0/0       N/A    N/A    N/A    5.04 ± 1.80
+deterministic  boundary     10/10      0/0/0       N/A    N/A    N/A    0.39 ± 0.13
+deterministic  negative     20/20      0/0/0       N/A    N/A    N/A    0.48 ± 0.55
+deterministic  positive     75/75      85/0/0       1.000  1.000  1.000  0.43 ± 0.28
+deterministic  transient    10/10      0/0/0       N/A    N/A    N/A    0.41 ± 0.32
+
+================================================================================================
+3. SUMMARY BY SCENARIO AND ARM (k/n EXACT MATCH)
+================================================================================================
+Scenario                               Arm            Exact    TP/FP/FN    P      R      F1     Lat(s)
+------------------------------------------------------------------------------------------------
+slurm_boundary_full_no_queue           agent          3/3     0/0/0       N/A    N/A    N/A    4.66 ± 0.13
+slurm_boundary_full_no_queue           deterministic  5/5     0/0/0       N/A    N/A    N/A    0.38 ± 0.07
+k8s_boundary_full_no_pending           agent          4/4     0/0/0       N/A    N/A    N/A    4.05 ± 0.20
+k8s_boundary_full_no_pending           deterministic  5/5     0/0/0       N/A    N/A    N/A    0.40 ± 0.18
+slurm_positive_draining_with_pending   agent          4/4     4/0/0       1.000  1.000  1.000  4.48 ± 0.30
+slurm_positive_draining_with_pending   deterministic  5/5     5/0/0       1.000  1.000  1.000  0.32 ± 0.08
+holdout_k8s_near_threshold             agent          3/4     3/0/1       1.000  0.750  0.857  4.42 ± 0.19
+holdout_k8s_near_threshold             deterministic  5/5     5/0/0       1.000  1.000  1.000  0.43 ± 0.12
+k8s_positive_capacity_pressure         agent          4/4     4/0/0       1.000  1.000  1.000  4.57 ± 0.05
+k8s_positive_capacity_pressure         deterministic  5/5     5/0/0       1.000  1.000  1.000  0.40 ± 0.11
+holdout_slurm_capacity_pressure        agent          4/4     4/0/0       1.000  1.000  1.000  5.12 ± 0.23
+holdout_slurm_capacity_pressure        deterministic  5/5     5/0/0       1.000  1.000  1.000  0.41 ± 0.16
+holdout_k8s_over_provisioned           agent          4/4     4/0/0       1.000  1.000  1.000  4.32 ± 0.33
+holdout_k8s_over_provisioned           deterministic  5/5     5/0/0       1.000  1.000  1.000  0.36 ± 0.16
+holdout_k8s_under_provisioned          agent          1/4     1/0/3       1.000  0.250  0.400  11.11 ± 13.73
+holdout_k8s_under_provisioned          deterministic  5/5     5/0/0       1.000  1.000  1.000  0.32 ± 0.07
+k8s_positive_under_provisioned         agent          3/4     3/0/1       1.000  0.750  0.857  5.34 ± 1.47
+k8s_positive_under_provisioned         deterministic  5/5     5/0/0       1.000  1.000  1.000  0.29 ± 0.07
+slurm_positive_stranded_capacity       agent          3/4     3/0/1       1.000  0.750  0.857  5.48 ± 2.58
+slurm_positive_stranded_capacity       deterministic  5/5     5/0/0       1.000  1.000  1.000  0.36 ± 0.11
+k8s_multi_cluster_concurrent           agent          4/4     8/0/0       1.000  1.000  1.000  5.52 ± 0.49
+k8s_multi_cluster_concurrent           deterministic  5/5     10/0/0       1.000  1.000  1.000  0.85 ± 0.20
+slurm_positive_capacity_unavailable    agent          4/4     4/0/0       1.000  1.000  1.000  4.61 ± 0.54
+slurm_positive_capacity_unavailable    deterministic  5/5     5/0/0       1.000  1.000  1.000  0.28 ± 0.11
+slurm_transient_burst_filtered         agent          4/4     0/0/0       N/A    N/A    N/A    4.69 ± 0.19
+slurm_transient_burst_filtered         deterministic  5/5     0/0/0       N/A    N/A    N/A    0.53 ± 0.44
+slurm_healthy_idle                     agent          4/4     0/0/0       N/A    N/A    N/A    4.35 ± 0.36
+slurm_healthy_idle                     deterministic  5/5     0/0/0       N/A    N/A    N/A    0.32 ± 0.11
+holdout_k8s_tcc_b_isolated             agent          3/4     4/1/0       0.800  1.000  0.889  5.12 ± 0.44
+holdout_k8s_tcc_b_isolated             deterministic  5/5     5/0/0       1.000  1.000  1.000  0.91 ± 0.64
+multi_concurrent_anomalies             agent          3/4     7/0/1       1.000  0.875  0.933  5.10 ± 0.53
+multi_concurrent_anomalies             deterministic  5/5     10/0/0       1.000  1.000  1.000  0.73 ± 0.20
+holdout_k8s_transient_burst            agent          4/4     0/0/0       N/A    N/A    N/A    5.39 ± 2.69
+holdout_k8s_transient_burst            deterministic  5/5     0/0/0       N/A    N/A    N/A    0.29 ± 0.04
+slurm_negative_held_job                agent          4/4     0/0/0       N/A    N/A    N/A    5.60 ± 1.71
+slurm_negative_held_job                deterministic  5/5     0/0/0       N/A    N/A    N/A    0.41 ± 0.19
+k8s_positive_over_provisioned          agent          3/4     3/0/1       1.000  0.750  0.857  5.98 ± 2.11
+k8s_positive_over_provisioned          deterministic  5/5     5/0/0       1.000  1.000  1.000  0.28 ± 0.08
+k8s_positive_stranded_capacity         agent          3/4     3/0/1       1.000  0.750  0.857  6.26 ± 3.82
+k8s_positive_stranded_capacity         deterministic  5/5     5/0/0       1.000  1.000  1.000  0.19 ± 0.07
+slurm_positive_capacity_pressure       agent          4/4     4/0/0       1.000  1.000  1.000  5.45 ± 1.29
+slurm_positive_capacity_pressure       deterministic  5/5     5/0/0       1.000  1.000  1.000  0.33 ± 0.10
+k8s_healthy_well_sized                 agent          4/4     0/0/0       N/A    N/A    N/A    4.19 ± 0.30
+k8s_healthy_well_sized                 deterministic  5/5     0/0/0       N/A    N/A    N/A    0.82 ± 1.10
+slurm_healthy_normal_load              agent          3/3     0/0/0       N/A    N/A    N/A    4.62 ± 0.65
+slurm_healthy_normal_load              deterministic  5/5     0/0/0       N/A    N/A    N/A    0.39 ± 0.09
+
+================================================================================================
+4. SUMMARY BY ARM AND CLASSIFICATION
+================================================================================================
+Arm            Classification           Support  TP/FP/FN    P      R      F1
+------------------------------------------------------------------------------------------------
+agent          over_provisioned         20       18/1/2       0.947  0.900  0.923
+agent          under_provisioned        16       12/0/4       1.000  0.750  0.857
+agent          capacity_pressure        12       12/0/0       1.000  1.000  1.000
+agent          stranded_capacity        8        6/0/2       1.000  0.750  0.857
+agent          capacity_unavailable     12       11/0/1       1.000  0.917  0.957
+deterministic  over_provisioned         25       25/0/0       1.000  1.000  1.000
+deterministic  under_provisioned        20       20/0/0       1.000  1.000  1.000
+deterministic  capacity_pressure        15       15/0/0       1.000  1.000  1.000
+deterministic  stranded_capacity        10       10/0/0       1.000  1.000  1.000
+deterministic  capacity_unavailable     15       15/0/0       1.000  1.000  1.000
+
+================================================================================================
+5. SUMMARY BY ARM AND SCOPE
+================================================================================================
+Arm            Scope                    Support  TP/FP/FN    P      R      F1
+------------------------------------------------------------------------------------------------
+agent          cluster                  32       29/0/3       1.000  0.906  0.951
+agent          node                     36       30/1/6       0.968  0.833  0.896
+deterministic  cluster                  40       40/0/0       1.000  1.000  1.000
+deterministic  node                     45       45/0/0       1.000  1.000  1.000
+
+==========================================================================================================
+6. SUMMARY BY ARM AND SUBSET (BASE / EXTENDED / HOLDOUT)
+==========================================================================================================
+Arm            Subset       Exact      Acc      Wilson95          TP/FP/FN    P      R      F1     Lat(s)
+----------------------------------------------------------------------------------------------------------
+agent          base         57/62      91.9%    [82.5%, 96.5%]    35/0/5       1.000  0.875  0.933  4.97 ± 1.44
+agent          extended     4/4       100.0%   [51.0%, 100.0%]   8/0/0       1.000  1.000  1.000  5.52 ± 0.49
+agent          holdout      19/24      79.2%    [59.5%, 90.8%]    16/1/4       0.941  0.800  0.865  5.91 ± 5.60
+deterministic  base         80/80      100.0%   [95.4%, 100.0%]   50/0/0       1.000  1.000  1.000  0.40 ± 0.33
+deterministic  extended     5/5       100.0%   [56.6%, 100.0%]   10/0/0       1.000  1.000  1.000  0.85 ± 0.20
+deterministic  holdout      30/30      100.0%   [88.6%, 100.0%]   25/0/0       1.000  1.000  1.000  0.45 ± 0.34

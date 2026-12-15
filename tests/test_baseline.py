@@ -1,5 +1,5 @@
 from tcc import baseline
-from tcc.schema import ORCHESTRATOR_DIAGNOSES, Thresholds, envelope
+from tcc.schema import ORCHESTRATOR_DIAGNOSES, Thresholds, envelope, thresholds_hash
 
 
 class _FakeAdapter:
@@ -148,9 +148,14 @@ def test_k8s_node_boundaries_and_missing_usage(monkeypatch):
 def test_custom_thresholds_shared(monkeypatch):
     ov = _slurm_overview(alloc_ratio=0.80, alloc_min=0.80, pending_min=1, idle=1.6, max_node_idle=0.8)
     monkeypatch.setattr(baseline, "get_adapter", lambda c: _FakeAdapter(c, ov, missing=["usage"]))
-    custom = Thresholds(capacity_pressure_alloc_min=0.80)
+    custom = Thresholds(pressure_alloc_min=0.80)
+    assert thresholds_hash(custom) != thresholds_hash(Thresholds())
     findings = baseline.analyze_cluster("hpc-1", window_s=45, thresholds=custom)
     assert [f.classification for f in findings] == ["capacity_pressure"]
+    assert all("kind" not in f.model_dump() for f in findings)
+
+    custom_stranded = Thresholds(stranded_alloc_max=0.75)
+    assert baseline.analyze_cluster("hpc-1", window_s=45, thresholds=custom_stranded) == []
 
 
 def test_run_deterministic_multi_cluster(monkeypatch):
@@ -174,3 +179,16 @@ def test_run_deterministic_multi_cluster(monkeypatch):
         ("tcc-a", "capacity_pressure"),
         ("hpc-1", "capacity_unavailable"),
     ]
+    assert all("kind" not in f.model_dump() for f in report.findings)
+    assert report.summary == (
+        "Detected anomalies: "
+        "capacity_pressure on tcc-a/tcc-a (pending_min=1, cpu_allocated_ratio=0.9375, cpu_allocated_ratio_min=0.9375); "
+        f"capacity_unavailable on hpc-1/hpc-1 (unavailable_or_draining_nodes_min=1, nodes_by_state={slurm_ov['nodes_by_state']})."
+    )
+
+    healthy_ov = _slurm_overview(alloc_ratio=0.0, alloc_min=0.0, pending_min=0, unavail_min=0)
+    monkeypatch.setattr(baseline, "discover_clusters", lambda: [{"id": "hpc-1"}])
+    monkeypatch.setattr(baseline, "get_adapter", lambda c: _FakeAdapter("hpc-1", healthy_ov, missing=["usage"]))
+    healthy_report = baseline.run_deterministic(window_s=45)
+    assert healthy_report.findings == []
+    assert healthy_report.summary == "All inspected clusters operate within normal thresholds."

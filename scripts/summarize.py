@@ -2,13 +2,12 @@
 import argparse
 import json
 import math
-import re
 import statistics
 from collections import Counter
 from pathlib import Path
-from typing import Any
 
-_NUMBER_RE = re.compile(r"(?<![A-Za-z0-9_.-])(-?\d+(?:\.\d+)?)(?![A-Za-z0-9_-]|\.\d)(%?)")
+from tcc.grounding import check_numeric_grounding, extract_numbers_recursive
+
 CLASSIFICATIONS = (
     "over_provisioned",
     "under_provisioned",
@@ -17,6 +16,8 @@ CLASSIFICATIONS = (
     "capacity_unavailable",
 )
 SCOPES = ("cluster", "node")
+EXTENDED_SCENARIO_IDS = {"k8s_multi_cluster_concurrent"}
+SUBSETS = ("base", "extended", "holdout", "investigation", "textual")
 
 
 def wilson_ci(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
@@ -44,115 +45,6 @@ def mean_std(vals: list[float]) -> str:
     m = statistics.mean(vals)
     s = statistics.stdev(vals) if len(vals) > 1 else 0.0
     return f"{m:.2f} ± {s:.2f}"
-
-
-def extract_numbers_recursive(value: Any) -> list[tuple[float, bool]]:
-    """Recursively extract (number, is_percent) pairs from nested dicts, lists, scalars, and strings."""
-    found: list[tuple[float, bool]] = []
-    if isinstance(value, bool) or value is None:
-        return found
-    if isinstance(value, (int, float)):
-        num = float(value)
-        if math.isfinite(num):
-            found.append((num, False))
-        return found
-    if isinstance(value, str):
-        for match in _NUMBER_RE.finditer(value):
-            found.append((float(match.group(1)), bool(match.group(2))))
-        return found
-    if isinstance(value, dict):
-        for item in value.values():
-            found.extend(extract_numbers_recursive(item))
-        return found
-    if isinstance(value, (list, tuple)):
-        for item in value:
-            found.extend(extract_numbers_recursive(item))
-    return found
-
-
-def _extract_tool_numbers(trace: list[dict]) -> list[float]:
-    """Collect all numeric values returned by diagnostic tools (excluding submit_diagnosis)."""
-    nums: list[float] = []
-    for step in trace:
-        if step.get("tool") == "submit_diagnosis":
-            continue
-        raw_result = step.get("result")
-        payload: Any = raw_result
-        if isinstance(raw_result, str):
-            try:
-                payload = json.loads(raw_result)
-            except ValueError:
-                payload = raw_result
-        nums.extend(val for val, _ in extract_numbers_recursive(payload))
-    return nums
-
-
-def _is_trivial_small_int(val: float, is_percent: bool) -> bool:
-    """Ignore small bare integers in prose so counts/rule numbers don't skew grounding."""
-    return not is_percent and val.is_integer() and abs(val) <= 10
-
-
-def _is_number_grounded(val: float, is_percent: bool, tool_nums: list[float]) -> bool:
-    for ref in tool_nums:
-        if math.isclose(val, ref, rel_tol=1e-4, abs_tol=1e-6):
-            return True
-        if is_percent and (
-            math.isclose(val, ref, rel_tol=1e-2, abs_tol=1e-6)
-            or math.isclose(val / 100.0, ref, rel_tol=1e-2, abs_tol=1e-6)
-        ):
-            return True
-    return False
-
-
-def check_numeric_grounding(record: dict) -> dict[str, Any]:
-    """Verify recursively whether numbers in summary and evidence appear in trace tool outputs."""
-    trace = record.get("trace") or []
-    tool_steps = [s for s in trace if s.get("tool") != "submit_diagnosis"]
-    if not tool_steps:
-        return {"grounded": 0, "total": 0, "rate": None, "ungrounded": []}
-
-    tool_nums = _extract_tool_numbers(trace)
-
-    summary = record.get("summary")
-    findings = record.get("predictions")
-    if summary is None or findings is None:
-        accepted = [
-            s for s in trace
-            if s.get("tool") == "submit_diagnosis" and s.get("result") == "accepted" and isinstance(s.get("arguments"), dict)
-        ]
-        if accepted:
-            args = accepted[-1]["arguments"]
-            if summary is None:
-                summary = args.get("summary")
-            if findings is None:
-                findings = args.get("findings")
-
-    reported: list[tuple[float, bool]] = []
-    if summary:
-        reported.extend(
-            (val, is_pct)
-            for val, is_pct in extract_numbers_recursive(summary)
-            if not _is_trivial_small_int(val, is_pct)
-        )
-    for finding in findings or []:
-        if isinstance(finding, dict) and "evidence" in finding:
-            reported.extend(extract_numbers_recursive(finding["evidence"]))
-
-    grounded = 0
-    ungrounded: list[float] = []
-    for val, is_pct in reported:
-        if _is_number_grounded(val, is_pct, tool_nums):
-            grounded += 1
-        else:
-            ungrounded.append(val)
-
-    total = len(reported)
-    return {
-        "grounded": grounded,
-        "total": total,
-        "rate": (grounded / total) if total > 0 else None,
-        "ungrounded": ungrounded,
-    }
 
 
 def summarize_group(rows: list[dict]) -> dict:
@@ -260,12 +152,126 @@ def breakdown_by_finding_field(
     return results
 
 
+def scenario_subset(scenario_id: str) -> str:
+    """Classify a scenario identifier into 'base', 'extended', 'holdout', 'investigation', or 'textual'."""
+    if scenario_id.startswith("txt_"):
+        return "textual"
+    if scenario_id.startswith("inv_"):
+        return "investigation"
+    if scenario_id.startswith("holdout_"):
+        return "holdout"
+    if scenario_id in EXTENDED_SCENARIO_IDS:
+        return "extended"
+    return "base"
+
+
+def summarize_investigation_metrics(rows: list[dict]) -> dict:
+    """Aggregate expected_facts, expected_observations, override, recommendations, and grounding metrics."""
+    valid = [r for r in rows if r.get("status") == "ok"]
+    summary = summarize_group(rows)
+
+    facts_matched = sum(r.get("expected_facts_matched") or 0 for r in valid if r.get("expected_facts_total"))
+    facts_total = sum(r.get("expected_facts_total") or 0 for r in valid if r.get("expected_facts_total"))
+    obs_matched = sum(r.get("expected_obs_matched") or 0 for r in valid if r.get("expected_obs_total"))
+    obs_total = sum(r.get("expected_obs_total") or 0 for r in valid if r.get("expected_obs_total"))
+
+    has_override = any(
+        "rule_check_candidates" in r or r.get("override_discarded") is not None
+        for r in valid
+    )
+    cand_total = sum(
+        len(r.get("rule_check_candidates") or [])
+        for r in valid
+        if "rule_check_candidates" in r
+    )
+    ov_discarded = sum(
+        r.get("override_discarded") or 0
+        for r in valid
+        if r.get("override_discarded") is not None
+    )
+    ov_added = sum(
+        r.get("override_added") or 0
+        for r in valid
+        if r.get("override_added") is not None
+    )
+
+    has_recs = any(r.get("recommendations_count") is not None for r in valid)
+    recs_total = sum(
+        r.get("recommendations_count") or 0
+        for r in valid
+        if r.get("recommendations_count") is not None
+    )
+
+    if not has_override:
+        override_str = "N/A"
+    elif cand_total > 0:
+        override_str = (
+            f"disc={ov_discarded}/{cand_total} ({ov_discarded / cand_total * 100:.1f}%), "
+            f"add={ov_added}/{cand_total} ({ov_added / cand_total * 100:.1f}%)"
+        )
+    else:
+        override_str = f"disc={ov_discarded}/0, add={ov_added}/0"
+
+    return {
+        "facts_matched": facts_matched,
+        "facts_total": facts_total,
+        "facts": f"{facts_matched}/{facts_total} ({facts_matched / facts_total * 100:.1f}%)" if facts_total > 0 else "N/A",
+        "obs_matched": obs_matched,
+        "obs_total": obs_total,
+        "obs": f"{obs_matched}/{obs_total} ({obs_matched / obs_total * 100:.1f}%)" if obs_total > 0 else "N/A",
+        "candidates_total": cand_total if has_override else None,
+        "override_discarded": ov_discarded if has_override else None,
+        "override_added": ov_added if has_override else None,
+        "override": override_str,
+        "recommendations_count": recs_total if has_recs else None,
+        "recs": str(recs_total) if has_recs else "N/A",
+        "grounding": summary["grounding"],
+    }
+
+
+def breakdown_by_subset(rows: list[dict]) -> list[dict]:
+    """Compute exact-match accuracy and micro-averaged metrics by arm and scenario subset."""
+    arms = sorted({r["arm"] for r in rows})
+    row_subsets = {r.get("suite") or scenario_subset(r.get("scenario", "")) for r in rows}
+    subsets = [s for s in SUBSETS if s in row_subsets] + sorted(row_subsets - set(SUBSETS))
+    results: list[dict] = []
+    for arm in arms:
+        for subset in subsets:
+            sub = [
+                r for r in rows
+                if r["arm"] == arm and (r.get("suite") or scenario_subset(r.get("scenario", ""))) == subset
+            ]
+            if not sub:
+                continue
+            s = summarize_group(sub)
+            acc = (s["exact"] / s["valid"]) if s["valid"] > 0 else None
+            results.append({
+                "arm": arm,
+                "subset": subset,
+                **s,
+                "accuracy": acc,
+                "acc": f"{acc * 100:.1f}%" if acc is not None else "N/A",
+            })
+    return results
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Summarize TCC evaluation runs.")
     parser.add_argument("--input", default="results/eval_runs.jsonl", help="Path to JSONL file")
+    parser.add_argument(
+        "--suite",
+        choices=["all", *SUBSETS],
+        default="all",
+        help="Optional suite filter ('base', 'extended', 'holdout', 'investigation', 'textual', or 'all').",
+    )
     args = parser.parse_args()
 
     rows = [json.loads(line) for line in Path(args.input).read_text().splitlines() if line.strip()]
+    if args.suite != "all":
+        rows = [
+            r for r in rows
+            if (r.get("suite") or scenario_subset(r.get("scenario", ""))) == args.suite
+        ]
     arms = sorted({r["arm"] for r in rows})
 
     print("=" * 106)
@@ -342,6 +348,30 @@ def main() -> None:
                 f"{arm:<14} {b['value']:<24} {b['support']:<8} "
                 f"{b['tp']}/{b['fp']}/{b['fn']:<7} {b['p']:<6} {b['r']:<6} {b['f1']}"
             )
+
+    print("\n" + "=" * 106)
+    print("6. SUMMARY BY ARM AND SUBSET (BASE / EXTENDED / HOLDOUT)")
+    print("=" * 106)
+    print(f"{'Arm':<14} {'Subset':<12} {'Exact':<10} {'Acc':<8} {'Wilson95':<17} {'TP/FP/FN':<11} {'P':<6} {'R':<6} {'F1':<6} {'Lat(s)'}")
+    print("-" * 106)
+    for b in breakdown_by_subset(rows):
+        print(
+            f"{b['arm']:<14} {b['subset']:<12} {b['exact']}/{b['valid']:<7} {b['acc']:<8} "
+            f"{b['wilson']:<17} {b['tp']}/{b['fp']}/{b['fn']:<7} "
+            f"{b['p']:<6} {b['r']:<6} {b['f1']:<6} {b['lat']}"
+        )
+
+    print("\n" + "=" * 116)
+    print("7. INVESTIGATION, OVERRIDE & EXPLANATION METRICS")
+    print("=" * 116)
+    print(f"{'Arm':<14} {'Facts':<18} {'Observations':<18} {'Override (disc / add)':<40} {'Recs':<8} {'Ground'}")
+    print("-" * 116)
+    for arm in arms:
+        inv = summarize_investigation_metrics([r for r in rows if r["arm"] == arm])
+        print(
+            f"{arm:<14} {inv['facts']:<18} {inv['obs']:<18} "
+            f"{inv['override']:<40} {inv['recs']:<8} {inv['grounding']}"
+        )
 
 
 if __name__ == "__main__":
